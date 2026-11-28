@@ -35,6 +35,8 @@ RTX PRO 4500 Blackwell (32 GB), `3.3bpw`, FP8 KV, FP8 DFlash2, `--context 65536`
 - **Concurrent greedy parity:** `c=4` and `c=8` matched solo 1,536/1,536 tokens identically. `c=16` greedy showed a token-36 divergence from solo on both v3 and the prior build (independent of `--host-embed` and BF16 tiled unembed).
 - **LastLoop KV behavior:** Halves global KV bytes/token (`16,896 → 8,448 B/tok` FP8); plain 1-row decode and 8-row drafted verification can diverge slightly at chunk boundaries because later core loop passes overwrite earlier-pass KV slots.
 
+- **RTX 30 / 40 (`sm_89`, BF16 DFlash2, `TF_INKLING2_LAZY_HEAD=0`) planner checks:** `16gb` headless `180,480` pool (`180,224` cap), `16gb-desktop` `71,936` pool (`71,680` cap, DFlash2 ON), `16gb-long` `294,400` pool (`293,888` cap), `24gb` `c=4` `352,512` text / `273,408` vision (`294,912` / `214,528` desktop).
+
 ## v2 engine: shared KV pool
 
 The [planner receipts](planner/) report the shared global KV pool, per-request context cap and fixed bytes per stream. Prefix retention takes pages on demand from that pool for both the global KV rows and restart state. The planner reports the effective limit in retained pages, bytes and marks. Restart state has no reserved allocation. All 15 recipes use the same 3.3 bpw and 4.0 bpw checkpoint headers and FP8 DFlash2 bundle as the earlier build. The 24 GB, 32 GB and Spark recipes plan for 2, 4 and 8 requests, with the same counts for text and vision.

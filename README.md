@@ -62,7 +62,7 @@ All numbers below come directly from `tensorfold-native plan` against the actual
 - **32 GB (RTX 5090 / RTX PRO 4500):** Uses `4.0bpw` with **8 parallel streams** and a **741K** shared KV pool (681K desktop), matching v3's 8-stream batched DFlash2 sweet spot. Adding `-- --last-loop-kv` unlocks the full **1,048,576** per-request window with a **1.55M** KV pool.
 - **DGX Spark (GB10, 128 GB unified):** Runs `4.0bpw` with a **5.35M-token** shared KV pool (full **1M** context per request, enough for 5 concurrent 1M windows or massive prefix caching) at 8 default streams; pass `-- --parallel 16` for 16 concurrent streams (`5.19M` pool).
 
-*(On RTX 30 / 40 series (`sm_86`/`sm_89`), `start.sh` automatically selects the pinned BF16 DFlash2 drafter and replans the KV pool to fit your exact free VRAM at startup.)*
+*(On **RTX 30 / 40 series** (`sm_86`/`sm_89`), `start.sh` automatically selects the pinned BF16 DFlash2 drafter and plain output head (`TF_INKLING2_LAZY_HEAD=0`) and replans at startup. Because omitting the lazy-head proxy offsets the larger BF16 drafter weights, planner-verified capacities are nearly identical: **16 GB** fits `180,480` headless / `71,936` desktop with DFlash2 ON (`294,400` plain `--long`); **24 GB `c=4`** fits `352,512` text / `273,408` vision headless and `294,912` / `214,528` desktop.)*
 
 ---
 
