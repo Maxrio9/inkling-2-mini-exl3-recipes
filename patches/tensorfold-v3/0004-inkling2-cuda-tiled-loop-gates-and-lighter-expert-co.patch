@@ -1,7 +1,7 @@
 From 96b9a4b25eefeed1be3ae458d580c9b524f580b7 Mon Sep 17 00:00:00 2001
 From: Maxrio9 <70799635+Maxrio9@users.noreply.github.com>
 Date: Fri, 27 Nov 2026 16:32:29 +0100
-Subject: [PATCH 4/7] inkling2 cuda: tiled loop gates and lighter expert
+Subject: [PATCH 4/8] inkling2 cuda: tiled loop gates and lighter expert
  combine for Mini prefill on GB10, bit-identical
 
 - Gate-down and gate-up prompt kernels reuse weight tiles across rows and keep
@@ -28,6 +28,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  zig/src/families/inkling2/loop_math_cuda.zig  |  39 +++++
  zig/src/families/inkling2/loop_round.zig      |   2 +-
  9 files changed, 271 insertions(+), 7 deletions(-)
+ create mode 100644 zig/kernels/cuda/inkling2/loop_gate_tiles.cuh
 
 diff --git a/zig/kernels/cuda/exl3_experts.cu b/zig/kernels/cuda/exl3_experts.cu
 index f9974c08c4..c5bd915cc6 100644

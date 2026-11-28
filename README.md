@@ -1,218 +1,232 @@
-# Inkling 2 Mini on your GPU
+# Inkling 2 Mini EXL3 Recipes
 
-These recipes run Inkling 2 Mini locally on NVIDIA GPUs through an OpenAI-compatible API, on the TensorFold engine release [`inkling2-mini-exl3-v2`](https://github.com/Maxrio9/TensorFold/releases/tag/inkling2-mini-exl3-v2). They pair Maxrio9's EXL3 weights with Inco AI's DFlash2 drafter. [EXL3 weights](https://huggingface.co/Maxrio/Inkling-2-Mini-exl3) · [Original DFlash2 checkpoint](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2)
+Run **Inkling 2 Mini** (Thinking Machines' looped MoE reasoning + vision model) locally on NVIDIA GPUs through an OpenAI-compatible API — including **16 GB and 24 GB consumer cards**, **32 GB workstations**, and **DGX Spark**.
 
-## Pick your card
+This repository pairs [Maxrio's EXL3 weights](https://huggingface.co/Maxrio/Inkling-2-Mini-exl3) (`3.3bpw` / `4.0bpw`) with [Inco AI's DFlash2 speculative drafter](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) ([FP8 Blackwell package](https://huggingface.co/Maxrio/Inkling-2-Mini-DFlash2-FP8)) on the TensorFold [`inkling2-mini-exl3-v3`](https://github.com/Maxrio9/TensorFold/releases/tag/inkling2-mini-exl3-v3) engine release.
 
-Use the desktop row if this GPU also drives your display. The shared KV pool holds prompt and reply tokens for all active requests. One request can use most of the pool while other requests stay short. A request waits when its reservation exceeds the space available. The per-request cap bounds prompt plus reply length. All rows use FP8 KV. Each row comes from TensorFold's planner using the target weights and, where enabled, the packed DFlash2 checkpoint. [Planner receipts](data/planner)
+### Highlights in v3
+
+- **16 GB cards now get long context *and* DFlash2:** Zero-copy host RAM embeddings (`--host-embed`, on by default on discrete GPUs) + LastLoop KV (`--last-loop-kv`, on by default on 16 GB) lift 16 GB headless from **40K → 182K** tokens and unlock **DFlash2 + 76K KV** even on a 16 GB desktop driving a monitor.
+- **24 GB and 32 GB cards double concurrency *and* keep large KV pools:** 24 GB moves from 2 → **4 parallel streams** with a **355K** shared KV pool (larger than v2's 2-stream pool); 32 GB moves from 4 → **8 parallel streams** with a **741K** shared KV pool.
+- **Much faster prompt reading (prefill) and concurrent decode:** Up to **+79.7% faster 8K cold prefill** on RTX PRO 4500 (`2,663 → 4,785 tok/s`, `4,664 tok/s` with host-embed) and **+32% to +40% faster 8K–128K prefill** on DGX Spark (`1,476 → 2,065 tok/s` at 8K), plus batched multi-stream DFlash2 scaling cleanly to **305–311 tok/s** at 16 concurrent streams (`T=0.7`, thinking on).
+
+---
+
+## Quick Start
+
+Requires Linux (glibc 2.28+), an NVIDIA driver supporting CUDA 13+, Python 3.11+, and `nvidia-smi`.
+
+```sh
+git clone https://github.com/Maxrio9/inkling-2-mini-exl3-recipes.git
+cd inkling-2-mini-exl3-recipes
+./start.sh
+```
+
+`./start.sh` detects your GPU, display session, and free VRAM, downloads and SHA-256 verifies the matching v3 TensorFold release, EXL3 model branch, and DFlash2 drafter, sizes the KV pool to your card's current free memory, and serves an OpenAI-compatible API at `http://127.0.0.1:8080/v1` (check `http://127.0.0.1:8080/v1/models`).
+
+Useful launcher options:
+- `./start.sh --dry-run` — preview the chosen recipe without downloading anything.
+- `./start.sh --vision` — enable image input (24 GB and up).
+- `./start.sh --long` — use the 16 GB 246K long-context plain-decode preset.
+- `./start.sh -- --port 8081` — pass any TensorFold server flag after `--` (e.g. `-- --last-loop-kv`, `-- --no-host-embed`, `-- --parallel 16`, `-- --kv-cache bf16`).
+
+Re-run `./start.sh` anytime to pull recipe updates and newer engine releases.
+
+---
+
+## Pick Your Card
+
+Choose a **desktop** row if the same GPU drives your display (reserves 1 GiB for the desktop session). Every preset uses **FP8 KV** and a **shared paged KV pool**: all active requests draw from one pool, so a single request can use up to the per-request cap while shorter concurrent requests share the rest. Prefix caching is on by default inside the same pool and is reclaimed automatically (LRU) when live requests need space.
+
+All numbers below come directly from `tensorfold-native plan` against the actual EXL3 checkpoint headers and FP8 DFlash2 bundle ([planner receipts](data/planner)).
 
 <!-- planner-table:start -->
-| GPU memory | Model branch | Parallel requests | KV pool, text | KV pool, with vision | Per-request cap (text / vision) | DFlash2 | Configs |
-|---|---|---:|---:|---:|---:|---|---|
-| 12 GB | No fit | — | — | — | — | — | — |
-| 16 GB | `3.3bpw` | 1 | 40,192 | — | 39,936 | On | [Text](configs/16gb.toml) |
-| 16 GB, desktop | `3.3bpw` | 1 | 40,192 | — | 39,936 | Off | [Text](configs/16gb-desktop.toml) |
-| 16 GB, long context | `3.3bpw` | 1 | 77,056 | — | 76,800 | Off | [Text](configs/16gb-long.toml) |
-| 24 GB | `4.0bpw` | 2 | 342,272 | 263,936 | 340,992 / 263,168 | On | [Text](configs/24gb.toml) · [Vision](configs/24gb-vision.toml) |
-| 24 GB, desktop | `4.0bpw` | 2 | 283,136 | 206,592 | 282,624 / 205,824 | On | [Text](configs/24gb-desktop.toml) · [Vision](configs/24gb-desktop-vision.toml) |
-| 32 GB | `4.0bpw` | 4 | 762,880 | 683,776 | 761,856 / 681,984 | On | [Text](configs/32gb.toml) · [Vision](configs/32gb-vision.toml) |
-| 32 GB, desktop | `4.0bpw` | 4 | 705,280 | 624,896 | 703,488 / 623,616 | On | [Text](configs/32gb-desktop.toml) · [Vision](configs/32gb-desktop-vision.toml) |
-| DGX Spark | `4.0bpw` | 8 | 5,348,608 | 5,257,728 | 1,048,576 / 1,048,576 | On | [Text](configs/dgx-spark.toml) · [Vision](configs/dgx-spark-vision.toml) |
-| DGX Spark, desktop | `4.0bpw` | 8 | 5,285,120 | 5,194,240 | 1,048,576 / 1,048,576 | On | [Text](configs/dgx-spark-desktop.toml) · [Vision](configs/dgx-spark-desktop-vision.toml) |
+| GPU memory | Model branch | Parallel requests | KV pool, text | KV pool, with vision | Per-request cap (text / vision) | DFlash2 | Host embed / LastLoop KV | Configs |
+|---|---|---:|---:|---:|---:|---|---|---|
+| 12 GB | No fit | — | — | — | — | — | — | — |
+| 16 GB | `3.3bpw` | 1 | 181,504 | — | 181,248 | On | On / On | [Text](configs/16gb.toml) |
+| 16 GB, desktop | `3.3bpw` | 1 | 76,032 | — | 75,776 | On | On / On | [Text](configs/16gb-desktop.toml) |
+| 16 GB, long context | `3.3bpw` | 1 | 246,016 | — | 245,760 | Off | On / On | [Text](configs/16gb-long.toml) |
+| 24 GB | `4.0bpw` | 4 | 354,560 | 275,712 | 353,280 / 274,432 | On | On / Off | [Text](configs/24gb.toml) · [Vision](configs/24gb-vision.toml) |
+| 24 GB, desktop | `4.0bpw` | 4 | 296,960 | 216,576 | 294,912 / 215,040 | On | On / Off | [Text](configs/24gb-desktop.toml) · [Vision](configs/24gb-desktop-vision.toml) |
+| 32 GB | `4.0bpw` | 8 | 740,608 | 657,152 | 737,280 / 654,336 | On | On / Off | [Text](configs/32gb.toml) · [Vision](configs/32gb-vision.toml) |
+| 32 GB, desktop | `4.0bpw` | 8 | 681,472 | 598,016 | 678,912 / 595,968 | On | On / Off | [Text](configs/32gb-desktop.toml) · [Vision](configs/32gb-desktop-vision.toml) |
+| DGX Spark | `4.0bpw` | 8 | 5,346,816 | 5,255,936 | 1,048,576 / 1,048,576 | On | Off (unified) / Off | [Text](configs/dgx-spark.toml) · [Vision](configs/dgx-spark-vision.toml) |
+| DGX Spark, desktop | `4.0bpw` | 8 | 5,283,328 | 5,192,448 | 1,048,576 / 1,048,576 | On | Off (unified) / Off | [Text](configs/dgx-spark-desktop.toml) · [Vision](configs/dgx-spark-desktop-vision.toml) |
 <!-- planner-table:end -->
 
-The desktop rows leave 1 GiB for the display session. All 16 GB rows use a 0.5 GiB engine reserve. The headless 16 GB default uses DFlash2. The 16 GB desktop recipe uses plain decode and disables the lazy-head proxy. The 16 GB long-context recipe uses plain decode to leave more room for KV.
+### Why each card is sized this way
 
-Prompt caching is on by default. Repeated text and image prefixes can reuse the same global KV pages. When the engine retains a prefix, it takes additional pages from the same pool to save the convolution, sliding attention and drafter state needed to resume. The full pool is available to live requests, which can reclaim retained prefixes and their state in least-recently-used order. Use `--prompt-cache-gib N` to cap retention or set `--prompt-cache-gib 0` or `TF_KV_SHARE=0` to disable it.
+- **16 GB (RTX 4060 Ti 16G / 5060 Ti 16G / 5070 Ti / 4080 / 5080):** Uses `3.3bpw` (`0.5 GiB` engine reserve) with **host RAM embeddings** + **LastLoop KV** so you get real coding/agent context (**181K** headless, **76K** desktop) without giving up DFlash2 speculative decoding. Need maximum context? `./start.sh --long` reaches **246K** tokens on 16 GB.
+- **24 GB (RTX 3090 / 4090 / A5000 / L4):** Uses the higher-fidelity `4.0bpw` branch with host RAM embeddings freeing 883 MiB of VRAM, doubling default concurrency from 2 → **4 parallel streams** while still giving a **355K** shared KV pool (297K on desktop; ~75–89K average per stream at full 4-way load, or up to 353K on a single request). Adding `-- --last-loop-kv` stretches 24 GB to **707K** headless / **598K** desktop.
+- **32 GB (RTX 5090 / RTX PRO 4500):** Uses `4.0bpw` with **8 parallel streams** and a **741K** shared KV pool (681K desktop), matching v3's 8-stream batched DFlash2 sweet spot. Adding `-- --last-loop-kv` unlocks the full **1,048,576** per-request window with a **1.55M** KV pool.
+- **DGX Spark (GB10, 128 GB unified):** Runs `4.0bpw` with a **5.35M-token** shared KV pool (full **1M** context per request, enough for 5 concurrent 1M windows or massive prefix caching) at 8 default streams; pass `-- --parallel 16` for 16 concurrent streams (`5.19M` pool).
 
-The listed caps round the planner's maximum down to a multiple of 1,024 tokens. Each text and vision pair uses the same stream count. The launcher checks available memory before serving and lowers the selected cap if needed.
+*(On RTX 30 / 40 series (`sm_86`/`sm_89`), `start.sh` automatically selects the pinned BF16 DFlash2 drafter and replans the KV pool to fit your exact free VRAM at startup.)*
 
-## Start
+---
 
-1. Clone this repository and run `./start.sh`. It downloads the engine release, the model branch for your card and the drafter, verifies their checksums and starts the server.
-2. Once the server is ready, open [the model endpoint](http://127.0.0.1:8080/v1/models).
+## Performance (v3)
 
-The launcher uses Linux, Python 3.11 or newer, the NVIDIA driver and the [Hugging Face CLI](https://huggingface.co/docs/huggingface_hub/en/guides/cli). Run it again to update everything. `./start.sh --dry-run` shows the selected recipe. Add `--vision` before `--` to select the matching vision preset on a 24 GB or larger card. To start offline, supply `--engine-archive FILE` and `--model-dir DIR`. Drafted recipes also need a verified `dflash2/` bundle in that model directory or `-- --drafter DIR`. Run `./start.sh --help` for card, display, and model overrides. Pass TensorFold flags after `--`, as in `./start.sh -- --port 8081`.
+### Sampled decode at `T=0.7, top_k=20` (thinking on)
 
-On Blackwell, the launcher checks the 8-bit drafter repository [Maxrio/Inkling-2-Mini-DFlash2-FP8](https://huggingface.co/Maxrio/Inkling-2-Mini-DFlash2-FP8) and verifies `SHA256SUMS` before installing the bundle. If the package is absent, it downloads Inco AI's pinned BF16 checkpoint and checks each file against a pinned SHA-256 digest. Older GPUs use that BF16 checkpoint directly. The launcher exposes the verified bundle under the model's `dflash2/` path and uses it for both planning and serving.
+Measured on **RTX PRO 4500 Blackwell (32 GB)** with `3.3bpw`, FP8 KV, FP8 DFlash2, diverse code & prose prompts, `max_tokens=400`, `--context 65536`, prompt cache off. Aggregate tok/s (per-stream median in parentheses):
 
-The vision presets need the CUDA 13 cuBLAS runtime so TensorFold can find `libcublasLt.so.13`. PNG input uses the built-in decoder. JPEG and WebP input need the matching libraries listed in the archive's `RUNTIME.md`.
+| Concurrency | Code (v2 base → **v3**) | Code (v3 default host-embed) | Prose (v2 base → **v3**) | Prose (v3 default host-embed) |
+|---:|---:|---:|---:|---:|
+| **`c=1`** | `140.4` → **`155.3 tok/s`** (+10.6%) | `153.5 tok/s` | `117.5` → **`117.9 tok/s`** | `115.8 tok/s` |
+| **`c=4`** | `189.3` → **`196.5 tok/s`** (`49.8/s`) | **`209.2 tok/s`** (`52.8/s`) | `179.0` → **`198.2 tok/s`** (`50.1/s`, +10.7%) | `191.4 tok/s` (`48.8/s`) |
+| **`c=8`** | `232.4` → **`258.8 tok/s`** (`33.0/s`, +11.4%) | — | `234.9` → **`266.9 tok/s`** (`33.8/s`, +13.6%) | — |
+| **`c=16`** | *(capped at 8 in v2)* → **`304.9 tok/s`** (`19.4/s`) | **`296.1 tok/s`** (`18.8/s`) | *(capped at 8 in v2)* → **`310.9 tok/s`** (`19.6/s`) | **`300.7 tok/s`** (`19.0/s`) |
 
-### Manual install
+### Cold prefill (prompt reading)
 
-You need Linux with glibc 2.28 or newer, an NVIDIA driver that supports your GPU and CUDA 13, and the [Hugging Face CLI](https://huggingface.co/docs/huggingface_hub/en/guides/cli).
+Bracket-verified cold prefill (prompt cache disabled):
 
-1. **Download, verify and extract the engine archive** from the [`inkling2-mini-exl3-v2` release](https://github.com/Maxrio9/TensorFold/releases/tag/inkling2-mini-exl3-v2). Use Linux x86_64 for RTX 30 (sm_86), RTX 40 (sm_89), RTX 50 and RTX PRO Blackwell (sm_120). Use Linux aarch64 for DGX Spark (GB10, sm_121). Check the archive against the release's `SHA256SUMS`.
+| Hardware & branch | Prompt length | Baseline (`96b9a4b`) | **v3** | Gain |
+|---|---:|---:|---:|---:|
+| **RTX PRO 4500 · `3.3bpw`** | 8K | `2,663.0 tok/s` | **`4,785.4 tok/s`** (`4,664.1` w/ host-embed) | **+79.7%** (+75.1% host-embed) |
+| **DGX Spark · `4.0bpw`** | 8K | `1,476.3 tok/s` | **`2,064.5 tok/s`** | **+39.8%** |
+| **DGX Spark · `4.0bpw`** | 32K | `1,411.1 tok/s` | **`1,934.0 tok/s`** | **+37.1%** |
+| **DGX Spark · `4.0bpw`** | 128K | `1,189.2 tok/s` | **`1,567.1 tok/s`** | **+31.8%** |
 
-   From the directory where you extracted the archive, enter its folder.
+### Quality & precision checks
 
-   ```sh
-   cd tensorfold-1.3.4-linux-x86_64
-   ```
+- **v3 kernel accuracy:** 8-prompt KL oracle against baseline passed **8/8** with 100% top-1 agreement (`max KL 1.55e-9` on DGX Spark, `1.01e-7` on RTX PRO 4500). `c=1..8` greedy completions matched solo **1,536/1,536** tokens identically.
+- **FP8 KV vs BF16 KV:** A 300-item paired IFBench run scored **73.00%** (FP8) vs **72.33%** (BF16) on the loose measure (+0.67 pp, 95% CI −3.67 to +5.00 — no detectable loss). Pass `-- --kv-cache bf16` if you want unquantized KV (~half the KV capacity).
+- **Host-embed parity:** **1,024/1,024** bit-identical greedy tokens against in-VRAM embeddings while freeing **884 MiB** of real `nvidia-smi` GPU memory.
 
-   On DGX Spark, use the folder ending in `linux-aarch64`. The shared-pool presets apply to every CUDA target in the archives. The launcher checks current memory using the selected drafter and reduces the preset’s request cap if needed. On RTX 30 and 40 series, it plans with the BF16 drafter and the plain output head.
+---
 
-2. **Download the model branch for your GPU.** This command uses the 24 GB example. Use the launcher to install the matching drafter, or place a verified DFlash2 bundle in `inkling-mini/dflash2`.
+## Memory-Saving & Experimental Features
 
+| Feature | Flag / Env | Default | What it does & trade-offs |
+|---|---|---|---|
+| **Host RAM embeddings** | `--host-embed` / `--no-host-embed` (`TF_INKLING2_HOST_EMBED=0\|1`) | **On** (discrete GPUs) · **Off** (unified memory) | Keeps `model.llm.embed.weight` (`883.4 MiB`) in zero-copy pinned system RAM instead of GPU VRAM. Bit-identical greedy output; ~1–3% throughput delta. Pass `-- --no-host-embed` to pin embeddings in VRAM. |
+| **LastLoop KV** | `--last-loop-kv` (`TF_INKLING2_LAST_LOOP_KV=1`) | **On** in 16 GB presets · **Off** elsewhere | Shares physical KV slots across the 3 recurrent loop passes (halving global KV: `16,896 → 8,448 B/tok` FP8) while keeping all 48 conv states pass-local. **Trade-off:** plain 1-row decode and 8-row drafted verification can diverge slightly at chunk boundaries because later loop passes overwrite earlier-pass KV; opt in on 24 GB+ if you want 2× KV capacity. |
+| **LoopCD-Hidden guidance** | `--loopcd-hidden W` | **Off** (`0`) | Experimental contrastive guidance across Inkling's recurrent hidden states with weight `W` (e.g. `0.3`). Adds small scratch overhead accounted for by the planner. |
+| **16-stream concurrency** | `--parallel 16` | 1–8 per card | Unlocks up to 16 concurrent batched-DFlash2 streams (`305–311 tok/s` aggregate on RTX PRO 4500). Note: `c=1..8` greedy is 100% solo-identical; `c=16` greedy can show minor floating-point tie-breaks relative to solo. |
+
+---
+
+## Manual Install & Build From Source
+
+### Manual install (without `start.sh`)
+
+1. **Download and verify the engine archive** from [`inkling2-mini-exl3-v3`](https://github.com/Maxrio9/TensorFold/releases/tag/inkling2-mini-exl3-v3):
+   - `tensorfold-1.3.4-linux-x86_64.tar.gz` for RTX 30 (`sm_86`), RTX 40 (`sm_89`), RTX 50 & RTX PRO Blackwell (`sm_120`).
+   - `tensorfold-1.3.4-linux-aarch64.tar.gz` for DGX Spark (`sm_121`).
+   Verify against `SHA256SUMS`, extract, and enter the extracted directory.
+2. **Download the model branch for your GPU** (`3.3bpw` for 16 GB, `4.0bpw` for 24 GB+):
    ```sh
    hf download Maxrio/Inkling-2-Mini-exl3 --revision 4.0bpw --local-dir ./inkling-mini
    (cd inkling-mini && sha256sum --check --strict SHA256SUMS)
    ```
-
-3. **Save the config from the table and start TensorFold.** Save the raw TOML in the current folder as `recipe.toml`.
-
+   Place the verified DFlash2 bundle ([FP8 on Blackwell](https://huggingface.co/Maxrio/Inkling-2-Mini-DFlash2-FP8) or [BF16 on RTX 30/40](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2)) under `./inkling-mini/dflash2`.
+3. **Start TensorFold** with a config from [`configs/`](configs):
    ```sh
-   ./bin/tensorfold-native serve ./inkling-mini --config ./recipe.toml
+   ./bin/tensorfold-native serve ./inkling-mini --config ./configs/24gb.toml
    ```
+   For **16 GB** configs, prefix with `TENSORFOLD_MEMORY_RESERVE_GIB=0.5`.
 
-   For the **16 GB** configs, prefix the command with `TENSORFOLD_MEMORY_RESERVE_GIB=0.5`. For the **16 GB desktop** config, also set `TF_INKLING2_LAZY_HEAD=0`. The other configs use the engine's default reserve. If startup reports insufficient memory, free memory or lower `context` in the TOML.
-
-The OpenAI-compatible API is at `http://127.0.0.1:8080/v1`. Open `http://127.0.0.1:8080/v1/models` to see the model ID for your client.
+Vision presets require the CUDA 13 cuBLAS runtime (`libcublasLt.so.13`). PNG decoding is built in; JPEG/WebP libraries are listed in the archive's `RUNTIME.md`.
 
 ### Build from source
 
-Install Zig 0.17.0 and a CUDA toolkit with `nvcc` that supports your GPU. From the prepared TensorFold paged source checkout, set `-Dgpu` to the architecture in step 1.
+Requires Zig 0.17.0 and CUDA `nvcc` 13.2+ (`13.4` recommended for Blackwell MXFP8 MMA). From [Maxrio9/TensorFold](https://github.com/Maxrio9/TensorFold) branch `inkling2-mini-exl3-v3`:
 
 ```sh
-zig build -Dgpu=sm_120 -Dnvcc="$(command -v nvcc)"
+zig build native -Dsm=120 -Dnvcc="$(command -v nvcc)" -Doptimize=safe
 ```
 
-Use `zig-out/native/bin/tensorfold-native` in step 3. The TensorFold checkout's `RUNBOOK.md` describes how to build the grammar library alongside the native binary.
+Use `-Dsm=86,89,120` for multi-GPU x86_64 or `-Dsm=121` for DGX Spark. The standalone patch series over the `v2` base (`353717987a`) is also checked into [`patches/tensorfold-v3/`](patches/tensorfold-v3).
 
-## Speed measurements
+---
 
-The final paged build passed the 3% desktop throughput gate for single-request code, single-request prose, and four mixed requests. [Paged build results](data/MEASUREMENTS.md)
+## For Agents & Advanced Reference
 
-On RTX PRO 4500, the head-precision bracket served the 3.3bpw target with FP8 KV and FP8 DFlash2 layers. Each phase used three greedy repeats, 8,192 input tokens, 400 output tokens and disabled prompt caching.
+### Serve flags (CLI & TOML)
 
-| Workload | BF16 head control A | FP8 head | BF16 head control B | Pooled BF16 head median |
-|---|---:|---:|---:|---:|
-| Code | 186.49 | 184.28 | 177.58 | 181.02 |
-| Prose | 99.71 | 100.48 | 98.98 | 99.34 |
+| Flag | TOML key | What it does |
+|---|---|---|
+| `--config FILE` | — | Reads a TOML config file; CLI flags override file entries. |
+| `--context N` | `context` | Prompt + output cap per request. Omit for automatic sizing; `0` requires the full 1,048,576-token window. |
+| `--parallel N` | `parallel` | Concurrent request slots sharing the KV pool (1..16). |
+| `--kv-cache fp8\|bf16` | `kv-cache` | Target KV cache format (default `fp8`). |
+| `--no-drafts` | `no-drafts` | Disables DFlash2 speculative decoding. |
+| `--drafter DIR` | `drafter` | Explicit path to a DFlash2 bundle (default: `<model>/dflash2`). |
+| `--host-embed` / `--no-host-embed` | `host-embed` / `no-host-embed` | Zero-copy pinned host RAM embedding table (default **on** on discrete GPUs, **off** on unified memory). |
+| `--last-loop-kv` | `last-loop-kv` | Shares physical KV slots across the 3 core loop passes (2× KV capacity; default **on** in 16 GB presets). |
+| `--loopcd-hidden W` | `loopcd-hidden` | Enables experimental LoopCD-Hidden guidance with weight `W` (default `0`). |
+| `--prompt-cache-gib N` | `prompt-cache-gib` | Caps pool pages retained for prefix reuse (`0` or `TF_KV_SHARE=0` disables caching). |
+| `--vision` | `vision` | Enables multimodal image input and reserves vision encoder/row memory. |
+| `--host HOST`, `--port PORT`, `--name NAME` | `host`, `port`, `name` | Bind address, port, and OpenAI model ID. |
 
-Rates are median decode tokens per second. FP8 heads are the Blackwell default.
+Structured output (`response_format: {"type": "json_schema", ...}`) and automatic/required/named tool calls are supported via the bundled `lib/libtfgrammar.so`.
 
-### DGX Spark comparison
+### Custom config generator (`tools/recipes.py`)
 
-The Spark tests used DFlash2 with FP8 layers and head, disabled prompt caching, 8,192 input tokens and 400 greedy output tokens per request. Each rate is the median of three runs in decode tokens per second. The 4- and 8-request rates aggregate a fixed mix of code and prose over their common decode interval.
-
-| EXL3 branch | Target KV | 1 code | 1 prose | 4 mixed | 8 mixed |
-|---|---|---:|---:|---:|---:|
-| `3.3bpw` | FP8 | 86.59 | 47.15 | 75.97 | 97.18 |
-| `4.0bpw` | FP8 | 85.49 | 50.29 | 75.63 | 96.38 |
-| `3.3bpw` | BF16 | 84.78 | 51.06 | 78.69 | 97.72 |
-| `4.0bpw` | BF16 | 87.38 | 48.46 | 76.11 | 97.15 |
-
-The Spark recipe uses 4.0bpw with FP8 KV. At four and eight requests, the two FP8 quant branches were within 1% of each other. The 4.0bpw model had lower KL against the official checkpoint in the weight-release comparison (0.0084 vs 0.0121 nats). [EXL3 model card](https://huggingface.co/Maxrio/Inkling-2-Mini-exl3)
-
-### V3 development measurements
-
-These are development measurements from the V3 decode build. Each sample used FP8 KV, 8,192 input tokens, 400 output tokens, greedy sampling, and disabled prompt caching. Parallel figures count total decode tokens per second while all requests were decoding.
-
-| GPU and branch | Requests | Plain | With DFlash2 |
-|---|---|---:|---:|
-| RTX PRO 4500 · `3.3bpw` | 1, code / prose | 70.64 / 70.67 | 175.60 / 97.67 |
-| RTX PRO 4500 · `3.3bpw` | 2, code / prose | 111.70 / 111.56 | 131.65 / 117.80 |
-| RTX PRO 4500 · `3.3bpw` | 4, code / prose | 160.10 / 160.21 | 159.20 / 158.81 |
-| DGX Spark · `4.0bpw` | 1, code / prose | 38.75 / 38.67 | 86.68 / 49.24 |
-| DGX Spark · `4.0bpw` | 4, code / prose | 77.95 / 78.93 | 81.89 / 80.04 |
-
-The V3 desktop settings used FP8 drafter layers and a BF16 drafter head. The Spark development trial also used an FP8 drafter head. [Measurement settings and historical results](data/MEASUREMENTS.md)
-
-## KV precision and quality
-
-On the RTX PRO 4500, the teacher-forced gate compared the same 3.3bpw target weights over fixed token histories. The FP8 KV arm used the FP8 DFlash2 drafter and certified lazy head. The reference used BF16 KV, the BF16 drafter and the plain head.
-
-| Prompt length | Prompts | Top-1 agreement | Mean KL (nats) |
-|---|---:|---:|---:|
-| 8,192 | 16 | 990 / 1,024 | 0.01247 |
-| 32,768 | 4 | 251 / 256 | 0.00363 |
-
-The previously identified 8k prompt reproduced a mean KL of 0.11368. The certified head matched the dense greedy winner at all 1,260 checked decode positions within the FP8 arm.
-
-FP8 KV is the default on every card. The original 8k prompt accounts for most of the overall 0.01247 nats at 8k. The other 15 prompts average 0.00572 nats. Use `--kv-cache bf16` for the closest match to the unquantized cache. Expect about half the context when KV memory sets the limit. With the launcher, pass it as `./start.sh -- --kv-cache bf16`.
-
-A 300-item paired IFBench run at the model’s default thinking effort scored 73.00% with FP8 KV and 72.33% with BF16 KV on the loose measure. The paired difference was +0.67 percentage points (95% interval −3.67 to +5.00), with no detectable loss. Observed aggregate output rates were 175.98 tok/s with FP8 and 181.95 tok/s with BF16. [Evaluation details](data/MEASUREMENTS.md).
-
-## Good to know
-
-- DFlash2 sped up code more than prose in the single-request tests.
-- Parallel requests share the GPU's generation speed.
-- The vision-enabled configs accept image input through the OpenAI-compatible chat endpoint.
-- The card table estimates context from measured memory use, and the exact limits depend on free memory and the driver.
-
-## Credits
-
-Inkling 2 Mini is by [Thinking Machines](https://huggingface.co/thinkingmachines/Inkling-2-Mini). EXL3 weights and recipes are by [Maxrio9](https://github.com/Maxrio9). TensorFold is by [@ashhart](https://github.com/ashhart) and contributors.
-
-These contributors supplied upstream work used in the port.
-
-- Inco AI supplied the DFlash2 design and Mini checkpoint. [DFlash2](https://inco.ai/blog/dflash2/) · [Checkpoint](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2)
-- z-lab, Jian Chen, Yesheng Liang and Zhijian Liu supplied the original DFlash implementation. [DFlash](https://github.com/z-lab/dflash)
-- MiaAI-Lab supplied the structured-output, draft storage, lazy head, router, attention prefetch, CUDA graph, prefill and vision patches adapted for these recipes. [MiaAI-Lab](https://github.com/MiaAI-Lab)
-- @francip — [#3612](https://github.com/ashhart/TensorFold/pull/3612)
-- @ajensenwaud — [#4127](https://github.com/ashhart/TensorFold/pull/4127), [#4128](https://github.com/ashhart/TensorFold/pull/4128), [#4746](https://github.com/ashhart/TensorFold/pull/4746), [#4841](https://github.com/ashhart/TensorFold/pull/4841), [#4124](https://github.com/ashhart/TensorFold/pull/4124)
-- @jschmied (Jürgen Schmied) — [#4697](https://github.com/ashhart/TensorFold/pull/4697)
-- @jschmied and @ashhart — [#4786](https://github.com/ashhart/TensorFold/pull/4786)
-- @BlivionIaG — [#4337](https://github.com/ashhart/TensorFold/pull/4337), [#4704](https://github.com/ashhart/TensorFold/pull/4704)
-- @grantoverton — [#4471](https://github.com/ashhart/TensorFold/pull/4471)
-- @cwschroeder — [#4784](https://github.com/ashhart/TensorFold/pull/4784)
-
-## License
-
-The recipes, launcher, calculator and documentation in this repository are licensed under the Apache License, Version 2.0 ([LICENSE](LICENSE)). The work they use keeps its own license; [NOTICE](NOTICE) lists each one.
-
-- Inkling 2 Mini by Thinking Machines: Apache-2.0, with the [Model Acceptable Use Policy](https://thinkingmachines.ai/model-acceptable-use-policy/). The EXL3 weights are a quantized derivative under the same terms.
-- TensorFold and the Maxrio9 fork: Apache-2.0; code written before TensorFold 0.6.0 keeps its MIT notice. MiaAI-Lab's patches in the fork: Apache-2.0.
-- Inco AI's DFlash2 checkpoint and our 8-bit conversion of it: Apache-2.0. z-lab's DFlash: MIT.
-- xgrammar and dlpack, inside the release archive's grammar library: Apache-2.0.
-
-## For agents and advanced use
-
-| Serve flag | What it does |
-|---|---|
-| `--config FILE` | Reads a TOML config. Command-line values override the file. |
-| `--context N` | Sets the prompt-plus-output limit for each request. Omit it from a custom config for automatic sizing. A value of `0` requests the full model window and requires enough memory for it. |
-| `--parallel N` | Sets the concurrency limit. The model supports up to 16 requests sharing the pool. |
-| `--kv-cache fp8\|bf16` | Sets the target KV cache format. BF16 uses more memory. |
-| `--no-drafts` | Runs plain decoding. Remove `no-drafts = true` from the file to enable drafts. |
-| `--drafter DIR` | Chooses a drafter directory. The launcher normally passes the installed `dflash2/` bundle. |
-| `--prompt-cache-gib N` | Optionally caps the pool pages held for prefixes and their restart state. Zero disables prefix caching. |
-| `--vision` | Enables image input and reserves memory for the vision encoder and prompt rows. |
-| `--host HOST`, `--port PORT` | Set the listen address and port. |
-| `--name NAME` | Sets the model ID clients use. |
-
-The CUDA backend supports automatic, required and named tool calls and schema-constrained replies through `response_format` with `type: "json_schema"`. Required and schema-constrained replies use the grammar library in the release archive.
-
-### Make your own config
-
-The calculator asks TensorFold's planner (`tensorfold-native plan`) and prints TOML. The planner reads the downloaded model branch and needs no GPU. The planner ships in the release archive.
+`tools/recipes.py` wraps `tensorfold-native plan` (runs without a GPU by inspecting checkpoint headers) and outputs exact TOML:
 
 ```sh
 python3 tools/recipes.py --card 24 --model ./inkling-mini --drafter ./inkling-mini/dflash2 > recipe.toml
 ```
 
-| Calculator flag | What it does |
+| Flag | What it does |
 |---|---|
-| `--card 16\|24\|32\|spark` | Chooses the card class, its default branch, request count and engine reserve. |
-| `--model DIR` | The downloaded model branch whose checkpoint the planner reads. |
-| `--desktop` | Leaves 1 GiB for a desktop session on the same GPU. |
-| `--parallel N` | Sets the number of simultaneous requests, up to 16. |
-| `--drafter DIR`, `--no-drafts` | Plans with DFlash2 or plain decode. |
-| `--draft-min-context N` | Plans plain decode if drafting fits fewer than N tokens per request. |
-| `--plain-head` | Budgets the output head without the lazy-head proxy, as in the 16 GB desktop recipe. |
-| `--vision`, `--no-vision` | Includes or excludes vision memory. Vision is off by default and available from 24 GB up. |
-| `--prompt-cache`, `--no-prompt-cache` | Uses the engine's default shared prefix cache or disables it. |
-| `--prompt-cache-gib N` | Caps the pool pages held for prefixes and their restart state. Zero disables caching. |
-| `--kv fp8\|bf16` | Chooses the target KV format. BF16 uses more memory. |
-| `--reserve-gib R` | Sets the engine reserve, as `TENSORFOLD_MEMORY_RESERVE_GIB` would. |
-| `--binary PATH`, `--json` | Picks the engine binary; prints the planner's full report with bytes per component. |
+| `--card 16\|24\|32\|spark` | Selects card memory class, branch, default streams, reserve, and 16 GB LastLoop default. |
+| `--model DIR` | Downloaded EXL3 checkpoint directory. |
+| `--desktop` | Reserves 1 GiB for a display session on the same GPU. |
+| `--parallel N` | Overrides concurrent request count (1..16). |
+| `--drafter DIR`, `--no-drafts`, `--draft-min-context N` | Plans with DFlash2, plain decode, or automatic fallback below a minimum context. |
+| `--host-embed` / `--no-host-embed` | Overrides zero-copy host embedding placement. |
+| `--last-loop-kv` / `--no-last-loop-kv` | Enables or disables 2× LastLoop KV sharing. |
+| `--vision`, `--no-vision` | Includes or excludes vision memory (24 GB+). |
+| `--prompt-cache`, `--no-prompt-cache`, `--prompt-cache-gib N` | Controls shared-pool prefix retention. |
+| `--kv fp8\|bf16`, `--reserve-gib R`, `--plain-head` | KV precision, engine reserve, or plain head budgeting. |
+| `--binary PATH`, `--json`, `--record FILE` | Engine binary path, raw planner JSON output, or receipt recording. |
 
-Use `tensorfold-native plan` to check a specific context against available memory. For this 24 GB example, supply the free MiB available at CUDA startup:
+Direct planner check without the wrapper:
 
 ```sh
 ./bin/tensorfold-native plan ./inkling-mini --device-mib 24564 --free-mib 24229 \
-  --parallel 2 --context 65536 --kv-cache fp8 --vision --drafter ./inkling-mini/dflash2
+  --parallel 4 --context 65536 --kv-cache fp8 --vision --drafter ./inkling-mini/dflash2
 ```
 
-See the [measurement settings, results and memory model](data/MEASUREMENTS.md).
+### Patch series (`patches/tensorfold-v3/`)
+
+Applied cleanly on top of `Maxrio9/TensorFold` `353717987a`:
+
+1. `0001` — Optional LoopCD-Hidden guidance (`--loopcd-hidden W`, default off)
+2. `0002` — Faster Mini prefill on GB10 (`sm_121`), bit-identical
+3. `0003` — Resident EXL3 expert prefill on GB10 (`sm_121`), bit-identical
+4. `0004` — Tiled loop gates and lighter expert combine for Mini prefill
+5. `0005` — P1 fused native `mxf8f6f4` MXFP8 EXL3 experts, P2 `pfdense`/BF16-MMA/FP8-attn, D1 batched DFlash2
+6. `0006` — D2 `x3seg`/`x3ld`/fused `gate_up`+RMSNorm/BF16-unembed/`B=1` fast path + P3 lazy dense-MXFP8/8-warp `cp.async` FP8 prompt attn
+7. `0007` — Optional `--host-embed` (zero-copy RAM embedding), `--last-loop-kv` (2× KV), and `c=16` concurrent drafting
+8. `0008` — Default `--host-embed` ON for discrete GPUs (auto-off on unified memory), add `--no-host-embed`
+
+Full historical measurements, ablations, and memory validation live in [data/MEASUREMENTS.md](data/MEASUREMENTS.md) and [data/planner/](data/planner).
+
+---
+
+## Credits
+
+Inkling 2 Mini is by [Thinking Machines](https://huggingface.co/thinkingmachines/Inkling-2-Mini). EXL3 weights, v3 kernel optimizations, and recipes are by [Maxrio9](https://github.com/Maxrio9). TensorFold is by [@ashhart](https://github.com/ashhart) and contributors.
+
+Upstream work used in this port:
+- Inco AI — DFlash2 design and Mini checkpoint ([blog](https://inco.ai/blog/dflash2/) · [checkpoint](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2))
+- z-lab, Jian Chen, Yesheng Liang, and Zhijian Liu — original [DFlash](https://github.com/z-lab/dflash) implementation
+- [MiaAI-Lab](https://github.com/MiaAI-Lab) — structured-output, draft storage, lazy head, router, attention prefetch, CUDA graph, prefill, and vision patches adapted for these recipes
+- TensorFold contributors: @francip ([#3612](https://github.com/ashhart/TensorFold/pull/3612)), @ajensenwaud ([#4124](https://github.com/ashhart/TensorFold/pull/4124), [#4127](https://github.com/ashhart/TensorFold/pull/4127), [#4128](https://github.com/ashhart/TensorFold/pull/4128), [#4746](https://github.com/ashhart/TensorFold/pull/4746), [#4841](https://github.com/ashhart/TensorFold/pull/4841)), @jschmied ([#4697](https://github.com/ashhart/TensorFold/pull/4697), [#4786](https://github.com/ashhart/TensorFold/pull/4786)), @BlivionIaG ([#4337](https://github.com/ashhart/TensorFold/pull/4337), [#4704](https://github.com/ashhart/TensorFold/pull/4704)), @grantoverton ([#4471](https://github.com/ashhart/TensorFold/pull/4471)), @cwschroeder ([#4784](https://github.com/ashhart/TensorFold/pull/4784))
+
+---
+
+## License
+
+The recipes, launcher, calculator, patch series, and documentation in this repository are licensed under the **Apache License, Version 2.0** ([LICENSE](LICENSE)). Third-party components retain their respective licenses; see [NOTICE](NOTICE) for full attributions:
+
+- **Inkling 2 Mini** (Thinking Machines): Apache-2.0 with the [Model Acceptable Use Policy](https://thinkingmachines.ai/model-acceptable-use-policy/) (EXL3 weights are a quantized derivative under the same terms).
+- **TensorFold & Maxrio9 fork**: Apache-2.0 (pre-0.6.0 code retains its MIT notice); MiaAI-Lab patches: Apache-2.0.
+- **Inco AI DFlash2 & FP8 conversion**: Apache-2.0; z-lab DFlash: MIT.
+- **xgrammar & dlpack** (bundled `libtfgrammar.so`): Apache-2.0.

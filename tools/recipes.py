@@ -21,16 +21,16 @@ ROOT = Path(__file__).resolve().parents[1]
 # the model branch, the default request count, and the engine reserve each recipe starts with.
 # reserve_gib None keeps TensorFold's default (discrete: max(1 GiB, memory/32); unified: max(4 GiB, memory/10)).
 CARDS = {
-    '16': dict(device_mib=16303, unified=False, branch='3.3bpw', parallel=1, reserve_gib=0.5, kv='fp8'),
-    '24': dict(device_mib=24564, unified=False, branch='4.0bpw', parallel=2, reserve_gib=None, kv='fp8'),
-    '32': dict(device_mib=32607, unified=False, branch='4.0bpw', parallel=4, reserve_gib=None, kv='fp8'),
+    '16': dict(device_mib=16303, unified=False, branch='3.3bpw', parallel=1, reserve_gib=0.5, kv='fp8', last_loop_kv=True, host_embed=True),
+    '24': dict(device_mib=24564, unified=False, branch='4.0bpw', parallel=4, reserve_gib=None, kv='fp8', last_loop_kv=False, host_embed=True),
+    '32': dict(device_mib=32607, unified=False, branch='4.0bpw', parallel=8, reserve_gib=None, kv='fp8', last_loop_kv=False, host_embed=True),
     # DGX Spark: MemTotal and the MemAvailable measured before launch on an otherwise idle Spark.
-    'spark': dict(device_mib=124608, free_mib=119280, unified=True, branch='4.0bpw', parallel=8, reserve_gib=None, kv='fp8'),
+    'spark': dict(device_mib=124608, free_mib=119280, unified=True, branch='4.0bpw', parallel=8, reserve_gib=None, kv='fp8', last_loop_kv=False, host_embed=False),
 }
 DESKTOP_GIB = 1.0
 
 
-def planner_args(card, desktop, parallel, drafts, kv, reserve_gib, drafter=None, vision=False, prompt_cache_gib=None):
+def planner_args(card, desktop, parallel, drafts, kv, reserve_gib, drafter=None, vision=False, prompt_cache_gib=None, last_loop_kv=False, host_embed=None):
     c = CARDS[card]
     args = ['--device-mib', str(c['device_mib']), '--parallel', str(parallel), '--kv-cache', kv]
     if c['unified']:
@@ -47,6 +47,12 @@ def planner_args(card, desktop, parallel, drafts, kv, reserve_gib, drafter=None,
         args.append('--no-drafts')
     elif drafter:
         args += ['--drafter', str(drafter)]
+    if last_loop_kv:
+        args.append('--last-loop-kv')
+    if host_embed is True and c['unified']:
+        args.append('--host-embed')
+    elif host_embed is False and not c['unified']:
+        args.append('--no-host-embed')
     if vision:
         args.append('--vision')
     if prompt_cache_gib is not None:
@@ -77,6 +83,12 @@ def toml(report, card, desktop, reserve_gib, branch, kv):
     lines += [f'context = {context}', f"parallel = {report['parallel']}", f'kv-cache = "{kv}"']
     if recipe.get('prompt_cache_gib') is not None:
         lines.append(f"prompt-cache-gib = {recipe['prompt_cache_gib']}")
+    if recipe.get('last_loop_kv') or report.get('last_loop_kv'):
+        lines.append('last-loop-kv = true')
+    if recipe.get('host_embed') is False and not CARDS[card]['unified']:
+        lines.append('no-host-embed = true')
+    elif recipe.get('host_embed') is True and CARDS[card]['unified']:
+        lines.append('host-embed = true')
     if recipe.get('vision'):
         lines.append('vision = true')
     if not report['drafts']:
@@ -145,6 +157,8 @@ def main(argv=None):
     p.add_argument('--drafter', type=Path, help='DFlash2 bundle (default: dflash2 in model directory)')
     p.add_argument('--draft-min-context', type=int, help='use plain decoding if the drafter cannot reach this context')
     p.add_argument('--plain-head', action='store_true', help='budget the plain output head without a lazy-head proxy')
+    p.add_argument('--last-loop-kv', action=argparse.BooleanOptionalAction, help='share physical KV slots across loop passes for 2x KV capacity (default on for 16 GB)')
+    p.add_argument('--host-embed', action=argparse.BooleanOptionalAction, help='keep embedding table in pinned host RAM (default on for discrete GPUs, off on unified memory)')
     p.add_argument('--vision', action=argparse.BooleanOptionalAction, help='include vision memory (24 GB and up, default off)')
     cache_policy = p.add_mutually_exclusive_group()
     cache_policy.add_argument('--prompt-cache', action=argparse.BooleanOptionalAction,
@@ -161,6 +175,8 @@ def main(argv=None):
     reserve = a.reserve_gib if a.reserve_gib is not None else c['reserve_gib']
     branch = a.branch or c['branch']
     kv = a.kv or c['kv']
+    last_loop_kv = c['last_loop_kv'] if a.last_loop_kv is None else a.last_loop_kv
+    host_embed = c['host_embed'] if a.host_embed is None else a.host_embed
     vision = bool(a.vision)
     if vision and a.card == '16':
         p.error('--vision requires a 24 GB or larger card class')
@@ -175,7 +191,7 @@ def main(argv=None):
     parallel = a.parallel or c['parallel']
 
     def command(with_draft):
-        args = planner_args(a.card, a.desktop, parallel, with_draft, kv, reserve, a.drafter, vision, cache_cap)
+        args = planner_args(a.card, a.desktop, parallel, with_draft, kv, reserve, a.drafter, vision, cache_cap, last_loop_kv, host_embed)
         return [*prefix, *args, '--json']
 
     cmd = command(draft)
@@ -193,7 +209,7 @@ def main(argv=None):
     result = report['result'] if context == report['maximum'] else run_planner(cmd, context)['result']
     if not result['admitted']:
         sys.exit(result['message'] or 'The selected context does not fit')
-    report['recipe'] = dict(context=context, vision=vision, result=result)
+    report['recipe'] = dict(context=context, vision=vision, last_loop_kv=last_loop_kv, host_embed=host_embed, result=result)
     if cache_cap is not None:
         report['recipe']['prompt_cache_gib'] = cache_cap
     if a.plain_head:

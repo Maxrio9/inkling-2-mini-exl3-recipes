@@ -1,7 +1,7 @@
 From 9fd64ea104864b5816350487d6ed13233b689c51 Mon Sep 17 00:00:00 2001
 From: Maxrio9 <70799635+Maxrio9@users.noreply.github.com>
 Date: Fri, 27 Nov 2026 10:25:47 +0100
-Subject: [PATCH 1/7] inkling2 cuda: optional LoopCD-Hidden guidance
+Subject: [PATCH 1/8] inkling2 cuda: optional LoopCD-Hidden guidance
  (`--loopcd-hidden W`, default off)
 
 Training-free contrastive decoding for looped transformers (arXiv 2610.02185).
@@ -34,6 +34,8 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  zig/tests/cuda/inkling2_mini_exl3_main.zig   |  2 +
  zig/tests/cuda/inkling2_mini_verify.zig      |  2 +-
  16 files changed, 190 insertions(+), 3 deletions(-)
+ create mode 100644 docs/inkling2-loopcd.md
+ create mode 100644 zig/tests/cuda/inkling2_loopcd_test.zig
 
 diff --git a/docs/inkling2-loopcd.md b/docs/inkling2-loopcd.md
 new file mode 100644

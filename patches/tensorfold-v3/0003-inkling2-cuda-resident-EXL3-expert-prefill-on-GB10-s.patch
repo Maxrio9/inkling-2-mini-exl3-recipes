@@ -1,7 +1,7 @@
 From 9eb4e980134fa2f1e9fec7dd508b524e88794268 Mon Sep 17 00:00:00 2001
 From: Maxrio9 <70799635+Maxrio9@users.noreply.github.com>
 Date: Fri, 27 Nov 2026 14:41:57 +0100
-Subject: [PATCH 3/7] inkling2 cuda: resident EXL3 expert prefill on GB10
+Subject: [PATCH 3/8] inkling2 cuda: resident EXL3 expert prefill on GB10
  (sm_121), bit-identical
 
 Grouped gate/up and down prompt projections decode each packed weight tile once
@@ -22,6 +22,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  zig/src/cuda/exl3_experts.zig                 |  37 +++++-
  .../families/inkling2/loop_exl3_experts.zig   |  27 +++-
  4 files changed, 187 insertions(+), 10 deletions(-)
+ create mode 100644 zig/kernels/cuda/inkling2/exl3_resident.cuh
 
 diff --git a/zig/kernels/cuda/inkling2/exl3_batch.cu b/zig/kernels/cuda/inkling2/exl3_batch.cu
 index b1480b7258..04dc209f30 100644

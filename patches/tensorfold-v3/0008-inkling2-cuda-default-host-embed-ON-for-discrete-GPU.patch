@@ -1,0 +1,270 @@
+From d883d9e69c723f1ea916a0abc93d48001c889c1f Mon Sep 17 00:00:00 2001
+From: Maxrio9 <70799635+Maxrio9@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 17:57:27 +0100
+Subject: [PATCH 8/8] inkling2 cuda: default --host-embed ON for discrete GPUs,
+ add --no-host-embed
+
+---
+ zig/src/cli/cli.zig                       |  2 +-
+ zig/src/cli/plan_device.zig               |  8 +++++++-
+ zig/src/core/engine_api.zig               |  2 +-
+ zig/src/families/inkling2/cuda_native.zig |  6 +++---
+ zig/src/families/inkling2/loop.zig        |  5 +++--
+ zig/src/native/cuda.zig                   |  2 +-
+ zig/src/native/cuda_mini_capacity.zig     | 18 ++++++++++++++----
+ zig/src/native/cuda_options.zig           |  4 ++--
+ zig/src/platform/environment.zig          |  2 +-
+ zig/src/server/cli.zig                    |  3 +++
+ zig/src/server/cli_args.zig               |  2 +-
+ zig/src/server/main.zig                   |  2 +-
+ 12 files changed, 38 insertions(+), 18 deletions(-)
+
+diff --git a/zig/src/cli/cli.zig b/zig/src/cli/cli.zig
+index 06e2b4ba5e..19fb1b2ba3 100644
+--- a/zig/src/cli/cli.zig
++++ b/zig/src/cli/cli.zig
+@@ -22,7 +22,7 @@ const usage =
+     \\       tensorfold plan MODEL --device-mib N --parallel 1..16 [--unified] [--free-mib F] [--drafter DIR]
+     \\            [--vision [--vision-max-images N] [--vision-image-tokens N] [--vision-image-share request|fixed]]
+     \\                [--compute-capability SM] [--driver-mib D] [--desktop-reserve-gib G] [--reserve-gib R] [--limit-gib L]
+-    \\                [--kv-cache fp8|bf16] [--no-drafts] [--last-loop-kv] [--host-embed] [--context C] [--json]
++    \\                [--kv-cache fp8|bf16] [--no-drafts] [--last-loop-kv] [--host-embed|--no-host-embed] [--context C] [--json]
+     \\       tensorfold merge MODEL ADAPTER OUT
+     \\       tensorfold merge DENSE ADAPTER OUT --quantize SHIPPED
+     \\       tensorfold log [list|show ID|follow] [PATH] [--json]   (the request journal, read-only)
+diff --git a/zig/src/cli/plan_device.zig b/zig/src/cli/plan_device.zig
+index bd987238e8..fb35021f8a 100644
+--- a/zig/src/cli/plan_device.zig
++++ b/zig/src/cli/plan_device.zig
+@@ -26,7 +26,7 @@ pub const Options = struct {
+     unified: bool = false,
+     no_drafts: bool = false,
+     last_loop_kv: bool = false,
+-    host_embed: bool = false,
++    host_embed: ?bool = null,
+     drafter: ?[]const u8 = null,
+     vision: bool = false,
+     image_tokens: u32 = 4096,
+@@ -59,6 +59,8 @@ pub fn parse(args: []const []const u8) ?Options {
+             o.last_loop_kv = true;
+         } else if (eql(u8, flag, "--host-embed")) {
+             o.host_embed = true;
++        } else if (eql(u8, flag, "--no-host-embed")) {
++            o.host_embed = false;
+         } else if (eql(u8, flag, "--vision")) {
+             o.vision = true;
+         } else if (eql(u8, flag, "--json")) {
+@@ -231,6 +233,10 @@ pub fn run(a: Allocator, io: std.Io, out: *Writer, model: []const u8, dir: []con
+         try j.write(r.drafts);
+         try j.objectField("drafter");
+         try j.write(r.drafter);
++        try j.objectField("last_loop_kv");
++        try j.write(r.last_loop_kv);
++        try j.objectField("host_embed");
++        try j.write(r.host_embed);
+         try j.objectField("model_cap");
+         try j.write(r.model_cap);
+         try j.objectField("maximum");
+diff --git a/zig/src/core/engine_api.zig b/zig/src/core/engine_api.zig
+index 4eaeb4f55e..e27bd24a20 100644
+--- a/zig/src/core/engine_api.zig
++++ b/zig/src/core/engine_api.zig
+@@ -259,7 +259,7 @@ pub const Open = struct {
+     drafter_bits: u8 = 4,
+     loopcd_hidden: f32 = 0,
+     last_loop_kv: bool = false,
+-    host_embed: bool = false,
++    host_embed: ?bool = null,
+     rope_yarn: ?f64 = null, // --rope-yarn: YaRN over the checkpoint's trained window; families without it refuse
+     /// --record: each stream's committed rows and tapped features written under this folder, for drafter training.
+     record: ?[]const u8 = null,
+diff --git a/zig/src/families/inkling2/cuda_native.zig b/zig/src/families/inkling2/cuda_native.zig
+index 33ea431e1a..92bc32a491 100644
+--- a/zig/src/families/inkling2/cuda_native.zig
++++ b/zig/src/families/inkling2/cuda_native.zig
+@@ -45,7 +45,7 @@ pub const Options = struct {
+     drafts: bool,
+     loopcd_hidden: f32 = 0,
+     last_loop_kv: bool = false,
+-    host_embed: bool = false,
++    host_embed: ?bool = null,
+     kv8: bool = true,
+     segments: usize = 1,
+     slide: bool = false,
+@@ -263,8 +263,8 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+     defer if (bits) |*b| b.deinit();
+     var moved = false;
+     const last_loop = loop.lastLoopKv(o.last_loop_kv);
+-    const host_embed = loop.hostEmbed(o.host_embed);
+-    const unified = host_embed and (try ctx.attribute(.integrated)) != 0;
++    const unified = (try ctx.attribute(.integrated)) != 0;
++    const host_embed = loop.hostEmbed(o.host_embed, unified);
+     const before_weights = cuda.usage(false).device;
+     var w = try weights.load(gpa, ctx.d, &ck, &c, p, if (bits) |b| try pack.bitsMap(b.value) else null, host_embed, unified);
+     errdefer if (!moved) w.deinit();
+diff --git a/zig/src/families/inkling2/loop.zig b/zig/src/families/inkling2/loop.zig
+index c90655127b..9232da39e3 100644
+--- a/zig/src/families/inkling2/loop.zig
++++ b/zig/src/families/inkling2/loop.zig
+@@ -22,8 +22,9 @@ pub fn lastLoopKv(flag: bool) bool {
+     return flag or (@import("sys").environment.read(bool, "TF_INKLING2_LAST_LOOP_KV", false) catch false);
+ }
+ 
+-pub fn hostEmbed(flag: bool) bool {
+-    return flag or (@import("sys").environment.read(bool, "TF_INKLING2_HOST_EMBED", false) catch false);
++pub fn hostEmbed(flag: ?bool, unified: bool) bool {
++    if (flag) |v| return v;
++    return @import("sys").environment.read(bool, "TF_INKLING2_HOST_EMBED", !unified) catch !unified;
+ }
+ 
+ pub const CacheFormat = enum {
+diff --git a/zig/src/native/cuda.zig b/zig/src/native/cuda.zig
+index e6adb44638..94b6dac7b8 100644
+--- a/zig/src/native/cuda.zig
++++ b/zig/src/native/cuda.zig
+@@ -288,7 +288,7 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: a
+     var mini_plan: mini_capacity.Startup = .{ .a = a, .io = io, .request = o, .before = before, .capability = capability, .problem = problem };
+     if (comptime F == @import("inkling2").native) if (!try mini_plan.admit(&opts)) return null;
+     if (@hasField(F.Options, "room")) opts.room = .{ .ctx = &probe, .read = Probe.read };
+-    const offloaded = if (comptime F == @import("inkling2").native) opts.host_embed and !before.unified else false;
++    const offloaded = if (comptime F == @import("inkling2").native) (opts.host_embed orelse false) and !before.unified else false;
+     if (if (offloaded) null else try family_memory.weightRefusal(a, weights, before, held0)) |why| {
+         problem.* = why;
+         return null;
+diff --git a/zig/src/native/cuda_mini_capacity.zig b/zig/src/native/cuda_mini_capacity.zig
+index 6b171346f5..b9a3051256 100644
+--- a/zig/src/native/cuda_mini_capacity.zig
++++ b/zig/src/native/cuda_mini_capacity.zig
+@@ -25,7 +25,7 @@ pub const Query = struct {
+     cache_entries: usize = kv.most_snaps,
+     loopcd_hidden: f32 = 0,
+     last_loop_kv: bool = false,
+-    host_embed: bool = false,
++    host_embed: ?bool = null,
+ };
+ 
+ pub const Result = struct {
+@@ -59,6 +59,8 @@ pub const Report = struct {
+     model_cap: u32,
+     drafts: bool,
+     drafter: ?[]const u8,
++    last_loop_kv: bool = false,
++    host_embed: bool = false,
+     maximum: ?u32,
+     rounded_down: ?u32,
+     model_cap_binds: ?bool,
+@@ -202,10 +204,14 @@ pub fn plan(a: Allocator, io: std.Io, dir: []const u8, before: budget.Pool, q: Q
+         return null;
+     };
+     ck.last_loop_kv = q.last_loop_kv or ck.last_loop_kv;
+-    const host_savings = ck.placeHostEmbed(mini.loop.hostEmbed(q.host_embed), before.unified);
++    const host_embed = mini.loop.hostEmbed(q.host_embed, before.unified);
++    const host_savings = ck.placeHostEmbed(host_embed, before.unified);
+     var selected = q;
+     selected.cache_entries = @min(kv.most_snaps, try @import("core").kv_prompts.sharingDefault(q.cache_entries));
+-    return try search(a, &ck, before, weight_check - host_savings, selected);
++    var report = try search(a, &ck, before, weight_check - host_savings, selected);
++    report.last_loop_kv = ck.last_loop_kv;
++    report.host_embed = host_embed;
++    return report;
+ }
+ 
+ /// Set the exact same plan used by `plan --device-mib` on the native model opener.
+@@ -214,7 +220,7 @@ fn runtime(a: Allocator, io: std.Io, o: api.Open, before: budget.Pool, capabilit
+         problem.* = mini.native.explain(null, error.Inkling2TooManyStreams).?;
+         return false;
+     }
+-    opts.host_embed = mini.loop.hostEmbed(opts.host_embed);
++    opts.host_embed = mini.loop.hostEmbed(opts.host_embed, before.unified);
+     const q: Query = .{
+         .parallel = @min(o.lanes, max_streams),
+         .parallel_fixed = o.lanes_fixed,
+@@ -416,6 +422,10 @@ test "Mini capacity: host embedding saves device bytes only on discrete GPUs" {
+     const ck = try mini.capacity.testCheckpoint(a);
+     const q: Query = .{ .parallel = 1, .context = 4096, .cache_entries = 0 };
+     const gib = 1 << 30;
++    try std.testing.expect(mini.loop.hostEmbed(null, false));
++    try std.testing.expect(!mini.loop.hostEmbed(null, true));
++    try std.testing.expect(!mini.loop.hostEmbed(false, false));
++    try std.testing.expect(mini.loop.hostEmbed(true, true));
+     for ([_]bool{ false, true }) |unified| {
+         const pool: budget.Pool = .{ .total = 32 * gib, .free = 31 * gib, .reserve = 4 * gib, .limit = null, .unified = unified };
+         const off = (try search(a, &ck, pool, ck.checkpoint_bytes, q)).result;
+diff --git a/zig/src/native/cuda_options.zig b/zig/src/native/cuda_options.zig
+index 75cb21cf17..8d1ad0f578 100644
+--- a/zig/src/native/cuda_options.zig
++++ b/zig/src/native/cuda_options.zig
+@@ -55,8 +55,8 @@ pub fn set(comptime F: type, o: api.Open, opts: *F.Options, problem: *[]const u8
+     if (comptime @hasField(F.Options, "last_loop_kv")) {
+         opts.last_loop_kv = o.last_loop_kv;
+         opts.host_embed = o.host_embed;
+-    } else if (o.last_loop_kv or o.host_embed) {
+-        problem.* = if (o.last_loop_kv) "--last-loop-kv requires Inkling 2 Mini CUDA" else "--host-embed requires Inkling 2 Mini CUDA";
++    } else if (o.last_loop_kv or o.host_embed != null) {
++        problem.* = if (o.last_loop_kv) "--last-loop-kv requires Inkling 2 Mini CUDA" else "--host-embed / --no-host-embed requires Inkling 2 Mini CUDA";
+         return false;
+     }
+     if (comptime @hasField(F.Options, "drafter")) opts.drafter = o.drafter;
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 6f3a86a17f..8d67560894 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -43,7 +43,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_PREFILL_ROWS", .scope = .cuda, .kind = .size, .only = &.{ 2048, 4096 }, .forms = "2048 or 4096 rows per Mini EXL3 CUDA prompt pass (default 2048)" },
+     .{ .name = "TF_INKLING2_PFDENSE", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1 on Blackwell; tiled Mini EXL3 dense prefill)" },
+     .{ .name = "TF_INKLING2_LAST_LOOP_KV", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; share looped-layer KV across passes)" },
+-    .{ .name = "TF_INKLING2_HOST_EMBED", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; map Mini's embedding from pinned host memory)" },
++    .{ .name = "TF_INKLING2_HOST_EMBED", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1 on discrete GPUs, 0 on unified memory; map Mini's embedding from pinned host memory)" },
+     .{ .name = "TF_INKLING2_PREFILL_SLIDE", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (fused Mini EXL3 sliding prompt attention)" },
+     .{ .name = "TF_INKLING2_PREFILL_PROJECTIONS", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (1 enables paired Mini EXL3 prompt projections)" },
+     .{ .name = "TF_INKLING2_PREFILL_EXPERTS", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (1 enables 128-member Mini EXL3 prompt expert blocks)" },
+diff --git a/zig/src/server/cli.zig b/zig/src/server/cli.zig
+index 6c25f80e8f..559af1fc60 100644
+--- a/zig/src/server/cli.zig
++++ b/zig/src/server/cli.zig
+@@ -112,6 +112,7 @@ pub const flags = [_]Flag{
+     .{ .name = "--loopcd-hidden", .native = true },
+     .{ .name = "--last-loop-kv", .kind = .store_true, .native = cuda_build },
+     .{ .name = "--host-embed", .kind = .store_true, .native = cuda_build },
++    .{ .name = "--no-host-embed", .kind = .store_true, .native = cuda_build },
+     .{ .name = "--drafter-bits", .choices = &.{ "0", "4" }, .native = true },
+     .{ .name = "--rope-yarn", .native = cuda_build },
+     .{ .name = "--record", .path = true, .native = true },
+@@ -393,6 +394,8 @@ fn apply(a: Allocator, out: *Args, name: []const u8, value: ?[]const u8, u: *Usa
+         out.last_loop_kv = true;
+     } else if (is(name, "--host-embed")) {
+         out.host_embed = true;
++    } else if (is(name, "--no-host-embed")) {
++        out.host_embed = false;
+     } else if (is(name, "--prompt-seed")) out.prompt_seed = true else if (is(name, "--cache-salt-per-key")) out.cache_salt_per_key = true else if (is(name, "--max-tokens")) out.max_tokens = try int(u, a, name, v) else if (is(name, "--temperature")) out.temperature = try float(u, a, name, v) else if (is(name, "--top-p")) out.top_p = try float(u, a, name, v) else if (is(name, "--top-k")) out.top_k = try int(u, a, name, v) else if (is(name, "--min-p")) out.min_p = try float(u, a, name, v) else if (is(name, "--instruct-sampling")) out.instruct_sampling = if (try @import("family_sampling.zig").pairsProblem(a, v)) |why| return fail(u, a, "argument {s}: {s}: '{s}'", .{ name, why, v }) else v else if (is(name, "--thinking")) out.thinking = true else if (is(name, "--no-thinking")) out.thinking = false else if (is(name, "--reasoning-effort")) out.reasoning_effort = v else if (is(name, "--thinking-budget")) out.thinking_budget = try int(u, a, name, v) else if (is(name, "--thinking-reserve")) out.thinking_reserve = try int(u, a, name, v) else if (is(name, "--loop-guard")) out.loop_guard = true else if (is(name, "--loop-guard-stop")) out.loop_guard_stop = true else if (is(name, "--tool-think-close")) out.tool_think_close = true else if (is(name, "--execution-witness")) out.execution_witness = true else if (is(name, "--drafter")) out.drafter = v else if (is(name, "--loopcd-hidden")) out.loopcd_hidden = @floatCast(try float(u, a, name, v)) else if (is(name, "--drafter-bits")) out.drafter_bits = @intCast(try int(u, a, name, v)) else if (is(name, "--record")) out.record = v else if (is(name, "--kv-cache")) out.kv_cache = v else if (is(name, "--prompt-precision")) out.prompt_precision = v else if (is(name, "--no-drafts")) out.no_drafts = true else if (is(name, "--keep-warm")) out.keep_warm = try int(u, a, name, v) else if (is(name, "--idle-unload")) out.idle_unload = try int(u, a, name, v) else if (is(name, "--compact-at")) {
+         out.compact_auto = std.mem.eql(u8, v, "auto"); // each occurrence replaces both fields, so the last one wins
+         out.compact_fraction = null;
+diff --git a/zig/src/server/cli_args.zig b/zig/src/server/cli_args.zig
+index f844981080..98d95fbc72 100644
+--- a/zig/src/server/cli_args.zig
++++ b/zig/src/server/cli_args.zig
+@@ -78,7 +78,7 @@ pub const Args = struct {
+     drafter_bits: u8 = 4,
+     loopcd_hidden: f32 = 0,
+     last_loop_kv: bool = false,
+-    host_embed: bool = false,
++    host_embed: ?bool = null,
+     rope_yarn: ?f64 = null, // YaRN with this factor over the checkpoint's trained window (Qwen3.5/3.6 on CUDA)
+     record: ?[]const u8 = null, // drafter training rows written under this folder
+     kv_cache: ?[]const u8 = null, // null uses the backend and family default
+diff --git a/zig/src/server/main.zig b/zig/src/server/main.zig
+index f7db0b5d80..f4d2689e37 100644
+--- a/zig/src/server/main.zig
++++ b/zig/src/server/main.zig
+@@ -35,7 +35,7 @@ const usage_line = "usage: tensorfold serve [-h] [--config FILE.toml] [--host HO
+     " [--thinking | --no-thinking] [--reasoning-effort {low,medium,high,xhigh}]" ++
+     " [--thinking-budget THINKING_BUDGET] [--thinking-reserve THINKING_RESERVE] [--loop-guard] [--loop-guard-stop] [--tool-think-close] [--no-drafts]" ++
+     " [--drafter DRAFTER]" ++
+-    " [--loopcd-hidden W] [--last-loop-kv] [--host-embed] [--drafter-bits {0,4}] [--record RECORD] [--keep-warm SECONDS] [--idle-unload SECONDS]" ++
++    " [--loopcd-hidden W] [--last-loop-kv] [--host-embed | --no-host-embed] [--drafter-bits {0,4}] [--record RECORD] [--keep-warm SECONDS] [--idle-unload SECONDS]" ++
+     " [--silence-floor-dbfs DBFS] [--silence-seconds SECONDS]" ++
+     " [--silence-onset-s SECONDS] [--silence-onset-voiced-s SECONDS]" ++
+     " [--silence-mid-s SECONDS] [--silence-mid-min-voiced-s SECONDS] [--silence-redraws N]" ++
+-- 
+2.56.1
+

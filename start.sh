@@ -5,8 +5,8 @@ repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 cache=${XDG_CACHE_HOME:-"$HOME/.cache"}/inkling2-mini
 engine_repo=https://github.com/Maxrio9/TensorFold
 release_api=https://api.github.com/repos/Maxrio9/TensorFold/releases
-base_tag=inkling2-mini-exl3-v2
-source_pin=${INKLING_TENSORFOLD_SOURCE_PIN:-353717987a736b47f87039c89cfa675c820506c7}
+base_tag=inkling2-mini-exl3-v3
+source_pin=${INKLING_TENSORFOLD_SOURCE_PIN:-d883d9e69c723f1ea916a0abc93d48001c889c1f}
 model_repo=Maxrio/Inkling-2-Mini-exl3
 drafter_repo=Maxrio/Inkling-2-Mini-DFlash2-FP8
 drafter_upstream=incoai/Inkling-2-Mini-DFlash2
@@ -142,6 +142,15 @@ for ((i=0; i<${#extra[@]}; i++)); do
             if [[ $flag == --config ]]; then config=$value; else overrides[$flag]=$value; fi
             ;;
         --no-drafts) no_drafts=true ;;
+        --last-loop-kv)
+            [[ $arg == --last-loop-kv ]] || die '--last-loop-kv does not take a value'
+            overrides[--last-loop-kv]=true ;;
+        --host-embed)
+            [[ $arg == --host-embed ]] || die '--host-embed does not take a value'
+            overrides[--host-embed]=true ;;
+        --no-host-embed)
+            [[ $arg == --no-host-embed ]] || die '--no-host-embed does not take a value'
+            overrides[--host-embed]=false ;;
         --vision)
             [[ $arg == --vision ]] || die '--vision does not take a value'
             overrides[--vision]=true ;;
@@ -165,6 +174,7 @@ for key, default in (
     ("host", "127.0.0.1"), ("port", 8080), ("name", "inkling-2-mini"), ("drafter", ""),
     ("vision", False), ("vision-max-images", 4), ("vision-image-tokens", 4096),
     ("vision-image-share", "request"), ("prompt-cache-gib", ""),
+    ("last-loop-kv", False), ("host-embed", ""), ("no-host-embed", False),
 ):
     value = config.get(key, default)
     print(str(value).lower() if isinstance(value, bool) else value)
@@ -188,11 +198,14 @@ max_images=${overrides[--vision-max-images]:-${settings[9]}}
 image_tokens=${overrides[--vision-image-tokens]:-${settings[10]}}
 image_share=${overrides[--vision-image-share]:-${settings[11]}}
 prompt_cache=${overrides[--prompt-cache-gib]:-${settings[12]}}
+last_loop_kv=${overrides[--last-loop-kv]:-${settings[13]}}
+host_embed=${overrides[--host-embed]:-${settings[14]}}
+if [[ ! $host_embed && ${settings[15]} == true ]]; then host_embed=false; fi
 if [[ ${settings[3]} == true ]]; then no_drafts=true; fi
 if [[ $drafter == none ]]; then no_drafts=true; fi
-if [[ ${settings[14]} == true ]]; then export TF_INKLING2_LAZY_HEAD=${TF_INKLING2_LAZY_HEAD:-0}; fi
+if [[ ${settings[17]} == true ]]; then export TF_INKLING2_LAZY_HEAD=${TF_INKLING2_LAZY_HEAD:-0}; fi
 if [[ ! $branch ]]; then
-    branch=${settings[13]:-}
+    branch=${settings[16]:-}
     if [[ ! $branch ]]; then
         if [[ $card == 16 ]]; then branch=3.3bpw; else branch=4.0bpw; fi
     fi
@@ -462,6 +475,9 @@ fi
 if [[ $vision == true ]]; then
     model_flags+=(--vision --vision-max-images "$max_images" --vision-image-tokens "$image_tokens" --vision-image-share "$image_share")
 fi
+if [[ $last_loop_kv == true ]]; then model_flags+=(--last-loop-kv); fi
+if [[ $host_embed == true ]]; then model_flags+=(--host-embed); fi
+if [[ $host_embed == false ]]; then model_flags+=(--no-host-embed); fi
 if [[ $prompt_cache ]]; then model_flags+=(--prompt-cache-gib "$prompt_cache"); fi
 
 serve_flags+=("${model_flags[@]}")

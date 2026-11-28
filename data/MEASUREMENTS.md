@@ -1,5 +1,40 @@
 # TensorFold measurements
 
+## v3 engine: MXFP8 EXL3 prefill, batched DFlash2, host-embed & LastLoop KV
+
+All v3 measurements compare the v3 engine (`Maxrio9/TensorFold` branch `inkling2-mini-exl3-v3`, commit `d883d9e69c`) against the preceding stage-3 baseline (`96b9a4b25e`) on the same checkpoints (`3.3bpw` on RTX PRO 4500, `4.0bpw` on DGX Spark) with FP8 KV, FP8 DFlash2, and prompt caching disabled.
+
+### Publishable sampled decode (`T=0.7, top_k=20`, thinking ON)
+
+RTX PRO 4500 Blackwell (32 GB), `3.3bpw`, FP8 KV, FP8 DFlash2, `--context 65536`, diverse code and prose prompts, `max_tokens=400`, `c=1` median of 2 reps, `c=4/8/16` aggregate over the common active decode window:
+
+| Workload | Concurrency | Baseline (`96b9a4b`) | v3 (in-VRAM embed) | v3 (`--host-embed`, default) |
+|---|---:|---:|---:|---:|
+| Code | 1 | 140.43 tok/s | 155.30 tok/s (+10.6%) | 153.47 tok/s |
+| Code | 4 | 189.29 tok/s (47.9/s) | 196.50 tok/s (49.8/s) | 209.17 tok/s (52.8/s) |
+| Code | 8 | 232.37 tok/s (29.1/s) | 258.78 tok/s (33.0/s) | — |
+| Code | 16 | — | 304.90 tok/s (19.4/s, acc 66.0%) | 296.09 tok/s (18.8/s, acc 64.6%) |
+| Prose | 1 | 117.45 tok/s | 117.91 tok/s (+0.4%) | 115.75 tok/s |
+| Prose | 4 | 179.01 tok/s (45.1/s) | 198.18 tok/s (50.1/s) | 191.39 tok/s (48.8/s) |
+| Prose | 8 | 234.91 tok/s (29.5/s) | 266.85 tok/s (33.8/s) | — |
+| Prose | 16 | — | 310.88 tok/s (19.6/s, acc 61.6%) | 300.68 tok/s (19.0/s, acc 61.6%) |
+
+### Cold prefill bracket (prompt cache disabled)
+
+| Hardware & branch | Prompt len | Baseline (`96b9a4b`) | v3 | Delta |
+|---|---:|---:|---:|---:|
+| RTX PRO 4500 · `3.3bpw` | 8,192 | 2,663.0 tok/s | 4,785.4 tok/s (`4,664.1` w/ host-embed) | +79.7% (+75.1% host-embed) |
+| DGX Spark · `4.0bpw` | 8,192 | 1,476.3 tok/s | 2,064.5 tok/s (`2,071.8` @ 4096 rows) | +39.8% |
+| DGX Spark · `4.0bpw` | 32,768 | 1,411.1 tok/s | 1,934.0 tok/s (`1,954.3` @ 4096 rows) | +37.1% |
+| DGX Spark · `4.0bpw` | 131,072 | 1,189.2 tok/s | 1,567.1 tok/s (`1,580.6` @ 4096 rows) | +31.8% |
+
+### Verification & parity
+
+- **8-prompt KL oracle:** 8/8 PASS, 100% top-1 agreement; max KL `1.55e-9` nats (DGX Spark), `1.01e-7` nats (RTX PRO 4500).
+- **Host-embed parity & VRAM:** 1,024/1,024 bit-identical greedy tokens across plain, drafted, LastLoop, and LoopCD modes; `−884 MiB` measured `nvidia-smi` GPU memory (`926,318,592` bytes mapped in pinned system RAM).
+- **Concurrent greedy parity:** `c=4` and `c=8` matched solo 1,536/1,536 tokens identically. `c=16` greedy showed a token-36 divergence from solo on both v3 and the prior build (independent of `--host-embed` and BF16 tiled unembed).
+- **LastLoop KV behavior:** Halves global KV bytes/token (`16,896 → 8,448 B/tok` FP8); plain 1-row decode and 8-row drafted verification can diverge slightly at chunk boundaries because later core loop passes overwrite earlier-pass KV slots.
+
 ## v2 engine: shared KV pool
 
 The [planner receipts](planner/) report the shared global KV pool, per-request context cap and fixed bytes per stream. Prefix retention takes pages on demand from that pool for both the global KV rows and restart state. The planner reports the effective limit in retained pages, bytes and marks. Restart state has no reserved allocation. All 15 recipes use the same 3.3 bpw and 4.0 bpw checkpoint headers and FP8 DFlash2 bundle as the earlier build. The 24 GB, 32 GB and Spark recipes plan for 2, 4 and 8 requests, with the same counts for text and vision.

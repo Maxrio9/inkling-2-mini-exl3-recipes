@@ -11,23 +11,23 @@ from recipes import CARDS, planner_args, run_planner, startup, toml
 
 ROOT = Path(__file__).resolve().parents[1]
 
-# config name -> (card, desktop, drafts, vision, streams)
+# config name -> (card, desktop, drafts, vision, streams, last_loop_kv)
 SHIPPED = {
-    '16gb': ('16', False, True, False, 1),
-    '16gb-long': ('16', False, False, False, 1),
-    '16gb-desktop': ('16', True, False, False, 1),
-    '24gb': ('24', False, True, False, 2),
-    '24gb-vision': ('24', False, True, True, 2),
-    '24gb-desktop': ('24', True, True, False, 2),
-    '24gb-desktop-vision': ('24', True, True, True, 2),
-    '32gb': ('32', False, True, False, 4),
-    '32gb-vision': ('32', False, True, True, 4),
-    '32gb-desktop': ('32', True, True, False, 4),
-    '32gb-desktop-vision': ('32', True, True, True, 4),
-    'dgx-spark': ('spark', False, True, False, 8),
-    'dgx-spark-vision': ('spark', False, True, True, 8),
-    'dgx-spark-desktop': ('spark', True, True, False, 8),
-    'dgx-spark-desktop-vision': ('spark', True, True, True, 8),
+    '16gb': ('16', False, True, False, 1, True),
+    '16gb-long': ('16', False, False, False, 1, True),
+    '16gb-desktop': ('16', True, True, False, 1, True),
+    '24gb': ('24', False, True, False, 4, False),
+    '24gb-vision': ('24', False, True, True, 4, False),
+    '24gb-desktop': ('24', True, True, False, 4, False),
+    '24gb-desktop-vision': ('24', True, True, True, 4, False),
+    '32gb': ('32', False, True, False, 8, False),
+    '32gb-vision': ('32', False, True, True, 8, False),
+    '32gb-desktop': ('32', True, True, False, 8, False),
+    '32gb-desktop-vision': ('32', True, True, True, 8, False),
+    'dgx-spark': ('spark', False, True, False, 8, False),
+    'dgx-spark-vision': ('spark', False, True, True, 8, False),
+    'dgx-spark-desktop': ('spark', True, True, False, 8, False),
+    'dgx-spark-desktop-vision': ('spark', True, True, True, 8, False),
 }
 
 
@@ -36,7 +36,7 @@ class RecipeTest(unittest.TestCase):
         return json.loads((ROOT / 'data/planner' / f'{name}.json').read_text())
 
     def test_shipped_configs_match_recorded_planner_reports(self):
-        for name, (card, desktop, drafts, vision, streams) in SHIPPED.items():
+        for name, (card, desktop, drafts, vision, streams, last_loop_kv) in SHIPPED.items():
             r = self.report(name)
             c = CARDS[card]
             self.assertEqual(r['model'], c['branch'], name)
@@ -44,6 +44,8 @@ class RecipeTest(unittest.TestCase):
             self.assertEqual(r['drafter'], 'DFlash2' if drafts else None, name)
             self.assertEqual(r['parallel'], streams, name)
             self.assertEqual(r['recipe']['vision'], vision, name)
+            self.assertEqual(r.get('last_loop_kv', False), last_loop_kv, name)
+            self.assertEqual(r.get('host_embed', False), not c['unified'], name)
             self.assertEqual(r['kv_cache'], c['kv'], name)
             expected = toml(r, card, desktop, c['reserve_gib'], c['branch'], c['kv'])
             config = (ROOT / 'configs' / f'{name}.toml').read_text()
@@ -74,14 +76,17 @@ class RecipeTest(unittest.TestCase):
                              pool * result['components']['global_kv_per_token']['bytes'], name)
 
     def test_planner_arguments(self):
-        self.assertEqual(planner_args('16', True, 1, False, 'fp8', 0.5),
+        self.assertEqual(planner_args('16', True, 1, False, 'fp8', 0.5, last_loop_kv=True, host_embed=True),
                          ['--device-mib', '16303', '--parallel', '1', '--kv-cache', 'fp8',
-                          '--desktop-reserve-gib', '1.0', '--reserve-gib', '0.5', '--no-drafts'])
+                          '--desktop-reserve-gib', '1.0', '--reserve-gib', '0.5', '--no-drafts', '--last-loop-kv'])
+        self.assertEqual(planner_args('24', False, 4, True, 'fp8', None, './draft', False, host_embed=False),
+                         ['--device-mib', '24564', '--parallel', '4', '--kv-cache', 'fp8',
+                          '--drafter', './draft', '--no-host-embed'])
         self.assertEqual(planner_args('spark', True, 8, True, 'fp8', None),
                          ['--device-mib', '124608', '--parallel', '8', '--kv-cache', 'fp8',
                           '--unified', '--compute-capability', '121', '--free-mib', '118256'])
-        self.assertEqual(planner_args('24', False, 2, True, 'fp8', None, './draft', True),
-                         ['--device-mib', '24564', '--parallel', '2', '--kv-cache', 'fp8',
+        self.assertEqual(planner_args('24', False, 4, True, 'fp8', None, './draft', True),
+                         ['--device-mib', '24564', '--parallel', '4', '--kv-cache', 'fp8',
                           '--drafter', './draft', '--vision'])
 
     def test_optional_prompt_cap_in_plan_and_toml(self):
@@ -143,7 +148,7 @@ class RecipeTest(unittest.TestCase):
         self.assertEqual(output.getvalue(), '16368 16384\n')
 
     def test_card_context_cache_and_vision(self):
-        for name, (card, _, _, vision, _) in SHIPPED.items():
+        for name, (card, _, _, vision, _, _) in SHIPPED.items():
             recipe = self.report(name)['recipe']
             self.assertGreaterEqual(recipe['context'], 8192, name)
             retention = recipe['result']['prefix_retention']

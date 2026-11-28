@@ -1,7 +1,7 @@
 From a59eebe5d17a3b05d52fa4bc8925e35f5a85a26b Mon Sep 17 00:00:00 2001
 From: Maxrio9 <70799635+Maxrio9@users.noreply.github.com>
 Date: Sat, 28 Nov 2026 16:14:56 +0100
-Subject: [PATCH 7/7] inkling2 cuda: optional --host-embed (zero-copy RAM
+Subject: [PATCH 7/8] inkling2 cuda: optional --host-embed (zero-copy RAM
  embed), --last-loop-kv (2x KV), and c=16 drafting
 
 ---
@@ -26,6 +26,7 @@ Subject: [PATCH 7/7] inkling2 cuda: optional --host-embed (zero-copy RAM
  zig/src/server/cli_args.zig                 |   2 +
  zig/src/server/main.zig                     |   2 +-
  20 files changed, 339 insertions(+), 134 deletions(-)
+ create mode 100644 zig/src/cuda/memory_buffers_test.zig
 
 diff --git a/zig/src/cli/cli.zig b/zig/src/cli/cli.zig
 index 7b1427fca8..06e2b4ba5e 100644

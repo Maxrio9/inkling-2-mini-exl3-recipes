@@ -1,7 +1,7 @@
 From 3e03dc8b9dd643d703628c1e0379ddfe6c78f4d9 Mon Sep 17 00:00:00 2001
 From: Maxrio9 <70799635+Maxrio9@users.noreply.github.com>
 Date: Sat, 28 Nov 2026 14:30:09 +0100
-Subject: [PATCH 5/7] inkling2 cuda: P1 fused MXFP8 EXL3 experts, P2
+Subject: [PATCH 5/8] inkling2 cuda: P1 fused MXFP8 EXL3 experts, P2
  pfdense/BF16-MMA/FP8-attn, D1 batched DFlash2
 
 ---
@@ -35,6 +35,9 @@ Subject: [PATCH 5/7] inkling2 cuda: P1 fused MXFP8 EXL3 experts, P2
  .../cuda/inkling2_mini_draft_acceptance.zig   |  77 ++++
  zig/tests/cuda/inkling2_mini_exl3_main.zig    |   2 +
  29 files changed, 1525 insertions(+), 258 deletions(-)
+ create mode 100644 zig/kernels/cuda/inkling2/bf16_tiles.cuh
+ create mode 100644 zig/kernels/cuda/inkling2/exl3_pfdense.cuh
+ create mode 100644 zig/kernels/cuda/inkling2/exl3_prefill_gm.cuh
 
 diff --git a/zig/build/cuda_kernels.zig b/zig/build/cuda_kernels.zig
 index 552afc44ac..01eccffed0 100644

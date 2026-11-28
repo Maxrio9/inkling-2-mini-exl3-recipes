@@ -6,6 +6,8 @@
   "kv_cache": "fp8",
   "drafts": true,
   "drafter": "DFlash2",
+  "last_loop_kv": false,
+  "host_embed": false,
   "model_cap": 1048576,
   "maximum": 1048576,
   "rounded_down": 1048576,
@@ -29,11 +31,11 @@
   },
   "result": {
     "context": 1048576,
-    "pool_tokens": 5257728,
+    "pool_tokens": 5255936,
     "fixed_bytes_per_stream": 350010892,
     "prefix_retention": {
-      "pages": 20538,
-      "bytes": 88834572288,
+      "pages": 20531,
+      "bytes": 88804294656,
       "marks": 64
     },
     "admitted": true,
@@ -65,32 +67,32 @@
         "gib": 0
       },
       "dense_scratch": {
-        "bytes": 7078656,
-        "gib": 0.006592512130737305
+        "bytes": 9570304,
+        "gib": 0.008913040161132812
       },
       "model_working": {
-        "bytes": 3678731500,
-        "gib": 3.426085691899061
+        "bytes": 3680598768,
+        "gib": 3.4278247207403183
       },
       "backend_shared": {
         "bytes": 6406480,
         "gib": 0.005966499447822571
       },
       "drafter_shared_other": {
-        "bytes": 9666304,
-        "gib": 0.009002447128295898
+        "bytes": 31261696,
+        "gib": 0.029114723205566406
       },
       "drafter_shared_taps": {
         "bytes": 37748736,
         "gib": 0.03515625
       },
       "drafter_attention_partials": {
-        "bytes": 532480,
-        "gib": 0.00049591064453125
+        "bytes": 4259840,
+        "gib": 0.00396728515625
       },
       "target_global_kv": {
-        "bytes": 88834572288,
-        "gib": 82.733642578125
+        "bytes": 88804294656,
+        "gib": 82.7054443359375
       },
       "target_page_table": {
         "bytes": 16388,
@@ -135,12 +137,12 @@
         "gib": 14.304808616638184
       },
       "first_stream_state": {
-        "bytes": 4838897480,
-        "gib": 4.506574459373951
+        "bytes": 4868579148,
+        "gib": 4.534217666834593
       },
       "model": {
-        "bytes": 20720842016,
-        "gib": 19.297787934541702
+        "bytes": 20750523684,
+        "gib": 19.325431142002344
       },
       "per_stream": {
         "bytes": 350010892,
@@ -151,8 +153,8 @@
         "gib": 2.2818113155663013
       },
       "ready": {
-        "bytes": 112005490548,
-        "gib": 104.313241828233
+        "bytes": 112004894584,
+        "gib": 104.31268679350615
       }
     },
     "rooms": {
@@ -165,16 +167,16 @@
         "gib": 89.5244115255773
       },
       "after_model": {
-        "bytes": 91287207444,
-        "gib": 85.01783706620336
+        "bytes": 91257525776,
+        "gib": 84.99019385874271
       },
       "extra_streams": {
-        "bytes": 91287207444,
-        "gib": 85.01783706620336
+        "bytes": 91257525776,
+        "gib": 84.99019385874271
       },
       "after_streams": {
-        "bytes": 2558912,
-        "gib": 0.0023831725120544434
+        "bytes": 3154876,
+        "gib": 0.0029382072389125824
       }
     }
   },
@@ -182,13 +184,15 @@
   "recipe": {
     "context": 1048576,
     "vision": true,
+    "last_loop_kv": false,
+    "host_embed": false,
     "result": {
       "context": 1048576,
-      "pool_tokens": 5257728,
+      "pool_tokens": 5255936,
       "fixed_bytes_per_stream": 350010892,
       "prefix_retention": {
-        "pages": 20538,
-        "bytes": 88834572288,
+        "pages": 20531,
+        "bytes": 88804294656,
         "marks": 64
       },
       "admitted": true,
@@ -220,32 +224,32 @@
           "gib": 0
         },
         "dense_scratch": {
-          "bytes": 7078656,
-          "gib": 0.006592512130737305
+          "bytes": 9570304,
+          "gib": 0.008913040161132812
         },
         "model_working": {
-          "bytes": 3678731500,
-          "gib": 3.426085691899061
+          "bytes": 3680598768,
+          "gib": 3.4278247207403183
         },
         "backend_shared": {
           "bytes": 6406480,
           "gib": 0.005966499447822571
         },
         "drafter_shared_other": {
-          "bytes": 9666304,
-          "gib": 0.009002447128295898
+          "bytes": 31261696,
+          "gib": 0.029114723205566406
         },
         "drafter_shared_taps": {
           "bytes": 37748736,
           "gib": 0.03515625
         },
         "drafter_attention_partials": {
-          "bytes": 532480,
-          "gib": 0.00049591064453125
+          "bytes": 4259840,
+          "gib": 0.00396728515625
         },
         "target_global_kv": {
-          "bytes": 88834572288,
-          "gib": 82.733642578125
+          "bytes": 88804294656,
+          "gib": 82.7054443359375
         },
         "target_page_table": {
           "bytes": 16388,
@@ -290,12 +294,12 @@
           "gib": 14.304808616638184
         },
         "first_stream_state": {
-          "bytes": 4838897480,
-          "gib": 4.506574459373951
+          "bytes": 4868579148,
+          "gib": 4.534217666834593
         },
         "model": {
-          "bytes": 20720842016,
-          "gib": 19.297787934541702
+          "bytes": 20750523684,
+          "gib": 19.325431142002344
         },
         "per_stream": {
           "bytes": 350010892,
@@ -306,8 +310,8 @@
           "gib": 2.2818113155663013
         },
         "ready": {
-          "bytes": 112005490548,
-          "gib": 104.313241828233
+          "bytes": 112004894584,
+          "gib": 104.31268679350615
         }
       },
       "rooms": {
@@ -320,16 +324,16 @@
           "gib": 89.5244115255773
         },
         "after_model": {
-          "bytes": 91287207444,
-          "gib": 85.01783706620336
+          "bytes": 91257525776,
+          "gib": 84.99019385874271
         },
         "extra_streams": {
-          "bytes": 91287207444,
-          "gib": 85.01783706620336
+          "bytes": 91257525776,
+          "gib": 84.99019385874271
         },
         "after_streams": {
-          "bytes": 2558912,
-          "gib": 0.0023831725120544434
+          "bytes": 3154876,
+          "gib": 0.0029382072389125824
         }
       }
     }

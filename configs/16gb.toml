@@ -1,6 +1,7 @@
 # Model branch: 3.3bpw. Pass its downloaded directory to serve.
 # Start with TENSORFOLD_MEMORY_RESERVE_GIB=0.5 set.
 # Context per request includes input and output; sized by tensorfold-native plan.
-context = 39936
+context = 181248
 parallel = 1
 kv-cache = "fp8"
+last-loop-kv = true
