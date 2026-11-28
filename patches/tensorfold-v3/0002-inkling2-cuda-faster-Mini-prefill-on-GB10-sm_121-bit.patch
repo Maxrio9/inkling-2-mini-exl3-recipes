@@ -1,0 +1,237 @@
+From e3df7f64b02ee10ceaede34c2cf50d9707f9feb7 Mon Sep 17 00:00:00 2001
+From: Maxrio9 <70799635+Maxrio9@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 12:49:57 +0100
+Subject: [PATCH 2/7] inkling2 cuda: faster Mini prefill on GB10 (sm_121),
+ bit-identical
+
+- Grouped EXL3 gate/up: a fixed four-bit Mini specialization (2304x1152, four
+  K splits) moves width and shape decisions out of the tiled loop; FP32 sums
+  keep their order. 3,365 -> 2,719 ms in an 8K trace.
+- BF16 relative projection: a 32x16 shared-memory tile path for large prompt
+  batches, with the same per-lane accumulation and BF16 rounding.
+  447 -> 137 ms.
+
+Spark1 4.0 bpw, 1M window, 8 slots (speedbench longctx, cold): 8K 921 -> 1,035,
+32K 879 -> 982, 128K 782 -> 873 tok/s. Prefill logits are bitwise identical on 8
+prompts; 24/24 greedy 400-token histories match; decode is within noise. The
+desktop (sm_120) path is unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ zig/kernels/cuda/exl3_grouped_prefill.cuh | 27 ++++++++++++++------
+ zig/kernels/cuda/inkling2/exl3_batch.cu   | 23 +++++++++++++++--
+ zig/kernels/cuda/inkling2/rows.cu         | 30 ++++++++++++++++-------
+ zig/src/families/inkling2/ops.zig         | 19 +++++++++++---
+ 4 files changed, 78 insertions(+), 21 deletions(-)
+
+diff --git a/zig/kernels/cuda/exl3_grouped_prefill.cuh b/zig/kernels/cuda/exl3_grouped_prefill.cuh
+index fa2a466e68..3c937a4cbe 100644
+--- a/zig/kernels/cuda/exl3_grouped_prefill.cuh
++++ b/zig/kernels/cuda/exl3_grouped_prefill.cuh
+@@ -7,6 +7,10 @@ namespace tf_exl3 {
+ 
+ constexpr int PREFILL_NT = 2;
+ constexpr int PREFILL_WARPS = 4;
++constexpr int MINI_PREFILL_K = 2304;
++constexpr int MINI_PREFILL_N = 1152;
++constexpr int MINI_PREFILL_SPLITS = 4;
++constexpr int MINI_PREFILL_K2 = 8;
+ 
+ // One K tile per warp. Store the already-decoded B fragments in lane order so every
+ // member warp can read them without shuffles or bank conflicts.
+@@ -53,20 +57,29 @@ __device__ __forceinline__ void stage_weights(const uint32_t* trellis, int nt0,
+     }
+ }
+ 
+-template <int Warps = PREFILL_WARPS>
++template <bool Mini4>
++__device__ __forceinline__ void stage_prefill_weights(const uint32_t* trellis, int nt0, int stride, int kt,
++                                                      int warp, int lane, int k2, PrefillWeights* weights) {
++    if constexpr (Mini4) stage_weights<MINI_PREFILL_K2>(trellis, nt0, stride, kt, warp, lane, weights);
++    else stage_weights(trellis, nt0, stride, kt, warp, lane, k2, weights);
++}
++
++template <int Warps = PREFILL_WARPS, bool Mini4 = false>
+ __device__ __forceinline__ void grouped_prefill(const GroupedArgs a, int item, int nblock, int z) {
+     if (item >= a.ucount[0]) return;
+     const int* plan = a.uids + 3 * item;
+     const int expert = plan[0];
+     if (expert == a.skip) return;
+     const int first = plan[1], count = plan[2];
+-    const int mat = z / a.sk, split = z % a.sk;
++    const int splits = Mini4 ? MINI_PREFILL_SPLITS : a.sk;
++    const int mat = z / splits, split = z % splits;
+     const auto* trellis = reinterpret_cast<const uint32_t*>(mat ? a.tp1[expert] : a.tp0[expert]);
+     const int k2 = mat ? a.k2_1[expert] : a.k2_0[expert];
+-    const int stride = a.ns > 0 ? a.ns : a.n / 16;
++    const int stride = Mini4 ? MINI_PREFILL_N / 16 : (a.ns > 0 ? a.ns : a.n / 16);
+     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+     const int g = lane / 4, t = lane % 4;
+-    const int per_part = a.k / 16 / a.sk / PREFILL_WARPS;
++    const int input_width = Mini4 ? MINI_PREFILL_K : a.k;
++    const int per_part = input_width / 16 / splits / PREFILL_WARPS;
+     const int k_tiles = PREFILL_WARPS * per_part; // preserve the original four K partials
+     const int split_start = split * k_tiles, nt0 = nblock * PREFILL_NT;
+     const int m0 = warp * 16 + g, m1 = m0 + 8;
+@@ -83,13 +96,13 @@ __device__ __forceinline__ void grouped_prefill(const GroupedArgs a, int item, i
+     // Consume contiguous K-tile waves, publishing the next wave into the other buffer.
+     // Commit each original K range as its last tile is consumed, keeping the FP32 sum order.
+     if (Warps <= PREFILL_WARPS || warp < k_tiles)
+-        stage_weights(trellis, nt0, stride, split_start + warp, warp, lane, k2, weights[0]);
++        stage_prefill_weights<Mini4>(trellis, nt0, stride, split_start + warp, warp, lane, k2, weights[0]);
+     for (int step = 0; step < k_tiles; step += Warps) {
+         __syncthreads();
+         const int read = (step / Warps) & 1;
+         if (step + Warps + (Warps > PREFILL_WARPS ? warp : 0) < k_tiles)
+-            stage_weights(trellis, nt0, stride, split_start + step + Warps + warp,
+-                          warp, lane, k2, weights[read ^ 1]);
++            stage_prefill_weights<Mini4>(trellis, nt0, stride, split_start + step + Warps + warp,
++                                         warp, lane, k2, weights[read ^ 1]);
+ 
+         if (warp * 16 < count) {
+ #pragma unroll
+diff --git a/zig/kernels/cuda/inkling2/exl3_batch.cu b/zig/kernels/cuda/inkling2/exl3_batch.cu
+index 6e710d1a10..b1480b7258 100644
+--- a/zig/kernels/cuda/inkling2/exl3_batch.cu
++++ b/zig/kernels/cuda/inkling2/exl3_batch.cu
+@@ -6,14 +6,33 @@ extern "C" __global__ void tf_exl3_grouped_short_2(tf_exl3::GroupedArgs a) {
+     tf_exl3::grouped_short(a, blockIdx.x, blockIdx.y, blockIdx.z);
+ }
+ 
+-extern "C" __global__ void tf_exl3_grouped_prefill_2(tf_exl3::GroupedArgs a) {
++template <bool Mini4>
++__device__ __forceinline__ void prefill_stripes(const tf_exl3::GroupedArgs a) {
+ #pragma unroll 1
+     for (int stripe = 0; stripe < 2; ++stripe) {
+-        tf_exl3::grouped_prefill(a, blockIdx.x, blockIdx.y * 2 + stripe, blockIdx.z);
++        tf_exl3::grouped_prefill<tf_exl3::PREFILL_WARPS, Mini4>(a, blockIdx.x, blockIdx.y * 2 + stripe, blockIdx.z);
+         __syncthreads();
+     }
+ }
+ 
++extern "C" __global__ void tf_exl3_grouped_prefill_2(tf_exl3::GroupedArgs a) {
++#if __CUDA_ARCH__ == 1210
++    using namespace tf_exl3;
++    if (a.k == MINI_PREFILL_K && a.n == MINI_PREFILL_N && a.sk == MINI_PREFILL_SPLITS &&
++        a.ns == 0 && blockIdx.x < a.ucount[0]) {
++        const int expert = a.uids[3 * blockIdx.x];
++        if (expert == a.skip) return;
++        const int* widths = blockIdx.z < MINI_PREFILL_SPLITS ? a.k2_0 : a.k2_1;
++        if (widths[expert] == MINI_PREFILL_K2) {
++            // Specialize the staged decoder and fixed K partitions, preserving the same FP32 sums.
++            prefill_stripes<true>(a);
++            return;
++        }
++    }
++#endif
++    prefill_stripes<false>(a);
++}
++
+ // Decode each mixed-width tile once per CTA for up to 128 members, in gate/up and down.
+ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_grouped_prefill_128_2(tf_exl3::GroupedArgs a) {
+ #pragma unroll 1
+diff --git a/zig/kernels/cuda/inkling2/rows.cu b/zig/kernels/cuda/inkling2/rows.cu
+index cb29302c00..c14f48d8bb 100644
+--- a/zig/kernels/cuda/inkling2/rows.cu
++++ b/zig/kernels/cuda/inkling2/rows.cu
+@@ -1,5 +1,6 @@
+ // Inkling 2's prompt-row kernels: the router's row dots in tiles (tf_ink2_rowdot's bits), the dense GEMM's epilogue.
+ #include <cstdint>
++#include <cuda_bf16.h>
+ 
+ #include "exl3_candidate.cuh"
+ 
+@@ -9,14 +10,10 @@ constexpr int kRows = 32, kOuts = 16, kCols = 128;
+ 
+ __device__ __forceinline__ float bf(uint16_t u) { return __uint_as_float(static_cast<uint32_t>(u) << 16); }
+ 
+-}  // namespace ink2r
+-
+-// fp32 sigmoid?(x[row] . W[j]): lane l sums columns l, l + 32, ... then the xor tree, as tf_ink2_rowdot; C % 128 == 0.
+-extern "C" __global__ void __launch_bounds__(256) tf_ink2_rowdot_tiles(const uint16_t* __restrict__ x,
+-                                                                       const uint16_t* __restrict__ W,
+-                                                                       float* __restrict__ out, int rows, int J,
+-                                                                       int C, int act) {
+-    using namespace ink2r;
++// Lane l sums columns l, l + 32, ... then the xor tree, as tf_ink2_rowdot; C % 128 == 0.
++template <bool Bf16>
++__device__ __forceinline__ void rowDotTiles(const uint16_t* __restrict__ x, const uint16_t* __restrict__ W,
++                                            void* __restrict__ out, int rows, int J, int C, int act) {
+     __shared__ float xs[kRows][kCols];
+     __shared__ float ws[kOuts][kCols];
+     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+@@ -64,11 +61,26 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2_rowdot_tiles(const uin
+             float s = acc[i][j];
+             for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+             if (lane != 0 || row >= rows || j0 + j >= J) continue;
+-            out[static_cast<size_t>(row) * J + j0 + j] = act == 1 ? 1.0f / (1.0f + expf(-s)) : s;
++            if (act == 1) s = 1.0f / (1.0f + expf(-s));
++            const size_t index = static_cast<size_t>(row) * J + j0 + j;
++            if constexpr (Bf16) static_cast<uint16_t*>(out)[index] = __bfloat16_as_ushort(__float2bfloat16_rn(s));
++            else static_cast<float*>(out)[index] = s;
+         }
+     }
+ }
+ 
++}  // namespace ink2r
++
++extern "C" __global__ void __launch_bounds__(256) tf_ink2_rowdot_tiles(
++    const uint16_t* x, const uint16_t* w, float* out, int rows, int j, int c, int act) {
++    ink2r::rowDotTiles<false>(x, w, out, rows, j, c, act);
++}
++
++extern "C" __global__ void __launch_bounds__(256) tf_ink2_rowdot_tiles_bf16(
++    const uint16_t* x, const uint16_t* w, uint16_t* out, int rows, int j, int c, int act) {
++    ink2r::rowDotTiles<true>(x, w, out, rows, j, c, act);
++}
++
+ // A warp a (row, 128-column block) of a prompt GEMM's fp32 sums: transform, svh, 2^-3 (tf_exl3_prompt_job's tail).
+ extern "C" __global__ void __launch_bounds__(32) tf_ink2_prompt_tail(const float* __restrict__ z, const __half* svh,
+                                                                      unsigned n, uint8_t* y, unsigned y_f32) {
+diff --git a/zig/src/families/inkling2/ops.zig b/zig/src/families/inkling2/ops.zig
+index 81ce2a6897..028fb3338a 100644
+--- a/zig/src/families/inkling2/ops.zig
++++ b/zig/src/families/inkling2/ops.zig
+@@ -62,6 +62,7 @@ pub const Kernels = struct {
+     mod: cuda.Module,
+     rows_mod: cuda.Module,
+     rowdot_tiles: cuda.Function,
++    rowdot_tiles_bf16: ?cuda.Function,
+     prompt_tail: cuda.Function,
+     embed: cuda.Function,
+     mix: cuda.Function,
+@@ -90,6 +91,10 @@ pub const Kernels = struct {
+             .mod = mod,
+             .rows_mod = rows_mod,
+             .rowdot_tiles = try rows_mod.function("tf_ink2_rowdot_tiles"),
++            .rowdot_tiles_bf16 = if (try d.currentCapability() == 121)
++                try rows_mod.function("tf_ink2_rowdot_tiles_bf16")
++            else
++                null,
+             .prompt_tail = try rows_mod.function("tf_ink2_prompt_tail"),
+             .embed = try mod.function("tf_ink2_embed"),
+             .mix = try mod.function("tf_ink2_mix"),
+@@ -145,9 +150,17 @@ pub fn mix(k: *const Kernels, s: cuda.Stream, m: MixArgs) !void {
+ pub fn rowdot(k: *const Kernels, s: cuda.Stream, x: u64, w: u64, out: u64, rows: usize, j: usize, c: usize, out_bf16: bool, sigmoid: bool) !void {
+     var a: cuda.Args = .{};
+     for ([_]u64{ x, w, out }) |v| a.add(v);
+-    if (rows >= 32 and !out_bf16 and c % 128 == 0) { // prompt rows: 32 x 16 tiles, the same sums in the same order
+-        for ([_]i32{ int(rows), int(j), int(c), @intFromBool(sigmoid) }) |v| a.add(v);
+-        return go(k.rowdot_tiles, s, .{ .x = @intCast((rows + 31) / 32), .y = @intCast((j + 15) / 16) }, 256, &a);
++    if (rows >= 32 and c % 128 == 0) {
++        const tiled: ?cuda.Function = if (!out_bf16)
++            k.rowdot_tiles
++        else if (rows > 128 and j >= 128)
++            k.rowdot_tiles_bf16
++        else
++            null;
++        if (tiled) |f| {
++            for ([_]i32{ int(rows), int(j), int(c), @intFromBool(sigmoid) }) |v| a.add(v);
++            return go(f, s, .{ .x = @intCast((rows + 31) / 32), .y = @intCast((j + 15) / 16) }, 256, &a);
++        }
+     }
+     for ([_]i32{ int(j), int(c), @intFromBool(out_bf16), @intFromBool(sigmoid) }) |v| a.add(v);
+     try go(k.rowdot, s, .{ .x = @intCast(rows), .y = @intCast((j + 7) / 8) }, 256, &a);
+-- 
+2.56.1
+

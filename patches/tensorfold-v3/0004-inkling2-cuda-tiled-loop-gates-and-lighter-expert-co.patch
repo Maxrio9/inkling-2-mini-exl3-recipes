@@ -1,0 +1,517 @@
+From 96b9a4b25eefeed1be3ae458d580c9b524f580b7 Mon Sep 17 00:00:00 2001
+From: Maxrio9 <70799635+Maxrio9@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 16:32:29 +0100
+Subject: [PATCH 4/7] inkling2 cuda: tiled loop gates and lighter expert
+ combine for Mini prefill on GB10, bit-identical
+
+- Gate-down and gate-up prompt kernels reuse weight tiles across rows and keep
+  their FP32 sum order; normalized message banks are shared.
+- Sliding-attention AR rows are computed once and shared by the three roles;
+  the relative table reuses weights across eight rows.
+- Resident Mini prefill uses a weighted-only expert combiner (ordered sum, no
+  unused per-slot writes).
+
+Spark1 4.0 bpw, 1M window, 8 slots, speedbench longctx cold: 8K 1,255 -> 1,423,
+32K 1,229 -> 1,386, 128K 1,062 -> 1,180 tok/s (4,096-row passes: 8K 1,495).
+Prefill logits are bitwise identical on 8 prompts on both GPUs; 24/24 decode
+histories are identical; desktop unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ zig/kernels/cuda/exl3_experts.cu              |  18 ++-
+ zig/kernels/cuda/inkling2/attention.cu        |  25 +++
+ zig/kernels/cuda/inkling2/loop_gate_tiles.cuh | 145 ++++++++++++++++++
+ zig/kernels/cuda/inkling2/loop_math.cu        |  31 +++-
+ zig/src/cuda/exl3_experts.zig                 |   7 +-
+ zig/src/families/inkling2/kernels.zig         |  10 +-
+ .../families/inkling2/loop_exl3_experts.zig   |   1 +
+ zig/src/families/inkling2/loop_math_cuda.zig  |  39 +++++
+ zig/src/families/inkling2/loop_round.zig      |   2 +-
+ 9 files changed, 271 insertions(+), 7 deletions(-)
+
+diff --git a/zig/kernels/cuda/exl3_experts.cu b/zig/kernels/cuda/exl3_experts.cu
+index f9974c08c4..c5bd915cc6 100644
+--- a/zig/kernels/cuda/exl3_experts.cu
++++ b/zig/kernels/cuda/exl3_experts.cu
+@@ -242,8 +242,9 @@ struct DownArgs {
+     int p, d, sk, experts, slots;
+ };
+ 
+-extern "C" __global__ void tf_exl3_down_combine(const DownArgs a) {
+-    __shared__ float4 part[32][32]; // [slot][lane]: the slot's 4 outputs of the lane
++template <int Slots, bool StorePairs>
++__device__ __forceinline__ void downCombine(const DownArgs a) {
++    __shared__ float4 part[Slots][32]; // [slot][lane]: the slot's 4 outputs of the lane
+     const int r = blockIdx.x, blk = blockIdx.y;
+     const int k = threadIdx.x >> 5, lane = threadIdx.x & 31;
+     const int n = blk * 128 + 4 * lane;
+@@ -262,7 +263,7 @@ extern "C" __global__ void tf_exl3_down_combine(const DownArgs a) {
+ #pragma unroll
+         for (int j = 0; j < 4; ++j) {
+             o[j] = v[j] * HAD_SCALE * __half2float(a.svh_d[(size_t)e * a.d + n + j]);
+-            a.y[(size_t)p * a.d + n + j] = o[j];
++            if constexpr (StorePairs) a.y[(size_t)p * a.d + n + j] = o[j];
+         }
+     } else {
+ #pragma unroll
+@@ -285,6 +286,17 @@ extern "C" __global__ void tf_exl3_down_combine(const DownArgs a) {
+     for (int j = 0; j < 4; ++j) a.out[(size_t)r * a.d + n + j] = acc[j];
+ }
+ 
++extern "C" __global__ void tf_exl3_down_combine(const DownArgs a) {
++    downCombine<32, true>(a);
++}
++
++#if __CUDA_ARCH__ == 1210
++// The Mini target consumes the weighted row only; sentinel slots still read the original fallback.
++extern "C" __global__ void __launch_bounds__(256) tf_ink2_exl3_down_combine_rows(const DownArgs a) {
++    downCombine<8, false>(a);
++}
++#endif
++
+ }  // namespace tf_exl3
+ 
+ extern "C" __global__ void tf_exl3_plan_rotate(const PlanStage a) {
+diff --git a/zig/kernels/cuda/inkling2/attention.cu b/zig/kernels/cuda/inkling2/attention.cu
+index 39bb54e257..8b163902e8 100644
+--- a/zig/kernels/cuda/inkling2/attention.cu
++++ b/zig/kernels/cuda/inkling2/attention.cu
+@@ -131,6 +131,31 @@ extern "C" __global__ void tf_ink2_rel_table(const uint16_t* __restrict__ rel, c
+     }
+ }
+ 
++#if __CUDA_ARCH__ == 1210
++extern "C" __global__ void __launch_bounds__(256) tf_ink2_rel_table_tiles(
++    const uint16_t* rel, const uint16_t* proj, uint16_t* tab, int head_rows) {
++    constexpr int Rows = 8, Dists = 256;
++    __shared__ float taps[Rows][ink2::kRel];
++    const int r0 = blockIdx.x * Rows, d = blockIdx.y * Dists + threadIdx.x;
++    if (threadIdx.x < Rows * ink2::kRel) {
++        const int row = r0 + threadIdx.x / ink2::kRel;
++        taps[threadIdx.x / ink2::kRel][threadIdx.x % ink2::kRel] =
++            row < head_rows ? ink2::bf(rel[size_t(r0) * ink2::kRel + threadIdx.x]) : 0.0f;
++    }
++    __syncthreads();
++    float sums[Rows] = {};
++#pragma unroll
++    for (int j = 0; j < ink2::kRel; ++j) {
++        const float w = ink2::bf(proj[j * ink2::kExtent + d]);
++#pragma unroll
++        for (int r = 0; r < Rows; ++r) sums[r] = __fmaf_rn(taps[r][j], w, sums[r]);
++    }
++#pragma unroll
++    for (int r = 0; r < Rows; ++r)
++        if (r0 + r < head_rows) tab[size_t(r0 + r) * ink2::kExtent + d] = ink2::tobf(sums[r]);
++}
++#endif
++
+ namespace ink2 {
+ 
+ // A global chunk's keys fold in sub-chunks of kSub, in a block each (split) or in order in the chunk's: same bits.
+diff --git a/zig/kernels/cuda/inkling2/loop_gate_tiles.cuh b/zig/kernels/cuda/inkling2/loop_gate_tiles.cuh
+new file mode 100644
+index 0000000000..a2c0adeaab
+--- /dev/null
++++ b/zig/kernels/cuda/inkling2/loop_gate_tiles.cuh
+@@ -0,0 +1,145 @@
++// Prompt controller tiles. Included after the reference controller's numeric helpers.
++#pragma once
++
++namespace ink2l {
++
++constexpr int GateCols = 2304;
++constexpr int GateTileRows = 8;
++constexpr int GateTileRanks = 8;
++constexpr int GateChains = 256;
++
++__device__ void gateDownTiles(const uint16_t* prepared, const uint16_t* down, uint16_t* zeta, int rows) {
++    __shared__ __align__(16) uint16_t x[GateTileRows][GateChains], w[GateTileRanks][GateChains];
++    __shared__ float partial[GateTileRows * GateTileRanks][GateChains / 32];
++    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
++    const int r0 = blockIdx.x * GateTileRows, o0 = blockIdx.y * GateTileRanks;
++    // Each thread owns the same strided K chain it held in a 256-thread reference block.
++    float sum[GateTileRows][GateTileRanks] = {};
++    for (int k0 = 0; k0 < 2 * GateCols; k0 += GateChains) {
++        __syncthreads();
++        for (int v = tid; v < (GateTileRows + GateTileRanks) * GateChains / 8; v += GateChains) {
++            const int line = v / (GateChains / 8), k = (v % (GateChains / 8)) * 8;
++            const bool weight = line >= GateTileRows;
++            const int src = weight ? o0 + line - GateTileRows : r0 + line;
++            const uint4 data = weight || src < rows
++                ? *reinterpret_cast<const uint4*>((weight ? down : prepared) + size_t(src) * (2 * GateCols) + k0 + k)
++                : make_uint4(0, 0, 0, 0);
++            *reinterpret_cast<uint4*>((weight ? w[line - GateTileRows] : x[line]) + k) = data;
++        }
++        __syncthreads();
++        float xs[GateTileRows], ws[GateTileRanks];
++#pragma unroll
++        for (int m = 0; m < GateTileRows; ++m) xs[m] = bf(x[m][tid]);
++#pragma unroll
++        for (int n = 0; n < GateTileRanks; ++n) ws[n] = bf(w[n][tid]);
++#pragma unroll
++        for (int m = 0; m < GateTileRows; ++m)
++#pragma unroll
++            for (int n = 0; n < GateTileRanks; ++n) sum[m][n] = __fmaf_rn(ws[n], xs[m], sum[m][n]);
++    }
++#pragma unroll
++    for (int m = 0; m < GateTileRows; ++m)
++#pragma unroll
++        for (int n = 0; n < GateTileRanks; ++n) {
++            const float s = warpSum(sum[m][n]);
++            if (lane == 0) partial[m * GateTileRanks + n][warp] = s;
++        }
++    __syncthreads();
++    for (int v = warp; v < GateTileRows * GateTileRanks; v += GateChains / 32) {
++        const float s = warpSum(lane < GateChains / 32 ? partial[v][lane] : 0.0f);
++        const int row = r0 + v / GateTileRanks, rank = o0 + v % GateTileRanks;
++        if (lane == 0 && row < rows) zeta[size_t(row) * kRank + rank] = tobf(s);
++    }
++}
++
++constexpr int GateUpRows = 8;
++constexpr int GateUpCols = 128;
++
++// A lane reuses its rank-weight vectors across eight rows, in the original rank order.
++__device__ void gateUpTiles(const float* h, const float* m, const uint16_t* zeta,
++                            const uint16_t* forget, const uint16_t* gain, float* out, int rows) {
++    __shared__ float z[GateUpRows][kRank];
++    const int r0 = blockIdx.x * GateUpRows, col = blockIdx.y * GateUpCols + threadIdx.x;
++    for (int i = threadIdx.x; i < GateUpRows * kRank; i += GateUpCols)
++        z[i / kRank][i % kRank] = r0 + i / kRank < rows ? bf(zeta[size_t(r0) * kRank + i]) : 0.0f;
++    __syncthreads();
++    const auto* f = reinterpret_cast<const uint4*>(forget + size_t(col) * kRank);
++    const auto* g = reinterpret_cast<const uint4*>(gain + size_t(col) * kRank);
++    float sf[GateUpRows] = {}, sg[GateUpRows] = {};
++#pragma unroll
++    for (int q = 0; q < kRank / 8; ++q) {
++        const uint4 fq = __ldg(f + q), gq = __ldg(g + q);
++        const uint32_t fw[4] = {fq.x, fq.y, fq.z, fq.w}, gw[4] = {gq.x, gq.y, gq.z, gq.w};
++#pragma unroll
++        for (int t = 0; t < 8; ++t) {
++            const float fb = bf(static_cast<uint16_t>(fw[t >> 1] >> (16 * (t & 1))));
++            const float gb = bf(static_cast<uint16_t>(gw[t >> 1] >> (16 * (t & 1))));
++#pragma unroll
++            for (int r = 0; r < GateUpRows; ++r) {
++                sf[r] = __fmaf_rn(fb, z[r][8 * q + t], sf[r]);
++                sg[r] = __fmaf_rn(gb, z[r][8 * q + t], sg[r]);
++            }
++        }
++    }
++#pragma unroll
++    for (int r = 0; r < GateUpRows; ++r) {
++        if (r0 + r >= rows) continue;
++        const size_t i = size_t(r0 + r) * GateCols + col;
++        const float old = __fmul_rn(__fsub_rn(1.0f, tanhf(sf[r])), h[i]);
++        const float added = __fmul_rn(tanhf(sg[r]), m[i]);
++        out[i] = __fadd_rn(old, added);
++    }
++}
++
++// A prompt row shares the same two normalized banks among its four controller messages.
++__device__ void messageRoles(const uint16_t* bank0, const uint16_t* bank1, const float* qm,
++                              const float* qkv, float* out, int rows, float eps) {
++    constexpr int Roles = 4, Steps = GateCols / GateChains;
++    __shared__ float sh[2 * Roles * 32], weights[Roles][2];
++    __shared__ float2 inv;
++    const int tid = threadIdx.x;
++    const size_t row = blockIdx.x;
++    float x[Steps], y[Steps], ss[2] = {};
++#pragma unroll
++    for (int k = 0; k < Steps; ++k) {
++        const size_t i = row * GateCols + tid + k * GateChains;
++        x[k] = bf(bank0[i]);
++        y[k] = bf(bank1[i]);
++        ss[0] = __fmaf_rn(x[k], x[k], ss[0]);
++        ss[1] = __fmaf_rn(y[k], y[k], ss[1]);
++    }
++    blockSums<2>(ss, sh);
++    if (tid == 0)
++        inv = make_float2(rsqrtf(__fadd_rn(__fdiv_rn(ss[0], float(GateCols)), eps)),
++                          rsqrtf(__fadd_rn(__fdiv_rn(ss[1], float(GateCols)), eps)));
++    __syncthreads();
++    const float* queries[Roles] = {qm, qkv, qkv + GateCols, qm + GateCols};
++    float dot[2 * Roles] = {};
++#pragma unroll
++    for (int k = 0; k < Steps; ++k) {
++        const int c = tid + k * GateChains;
++        x[k] = __fmul_rn(x[k], inv.x);
++        y[k] = __fmul_rn(y[k], inv.y);
++#pragma unroll
++        for (int role = 0; role < Roles; ++role) {
++            const float q = queries[role][c];
++            dot[2 * role] = __fmaf_rn(q, x[k], dot[2 * role]);
++            dot[2 * role + 1] = __fmaf_rn(q, y[k], dot[2 * role + 1]);
++        }
++    }
++    blockSums<2 * Roles>(dot, sh);
++    if (tid < Roles) {
++        const float scale = queryScale(GateCols);
++        softmax2(__fmul_rn(dot[2 * tid], scale), __fmul_rn(dot[2 * tid + 1], scale), weights[tid]);
++    }
++    __syncthreads();
++#pragma unroll
++    for (int role = 0; role < Roles; ++role)
++#pragma unroll
++        for (int k = 0; k < Steps; ++k) {
++            const float a = __fmul_rn(weights[role][0], x[k]), b = __fmul_rn(weights[role][1], y[k]);
++            out[(size_t(role) * rows + row) * GateCols + tid + k * GateChains] = __fadd_rn(a, b);
++        }
++}
++
++}  // namespace ink2l
+diff --git a/zig/kernels/cuda/inkling2/loop_math.cu b/zig/kernels/cuda/inkling2/loop_math.cu
+index af3e1267e8..0b37ea6f25 100644
+--- a/zig/kernels/cuda/inkling2/loop_math.cu
++++ b/zig/kernels/cuda/inkling2/loop_math.cu
+@@ -55,6 +55,7 @@ struct ArArgs {
+ };
+ 
+ // The AR half of Small's residual mix, without its fused RMSNorm. Needed before Mini's controller, not just after it.
++template <int Copies = 1>
+ __device__ void ar(const ArArgs a) {
+     __shared__ float sh[32 * (1 + kMaxQueries)];
+     __shared__ float wts[kMaxQueries][kMaxBlocks + 1];
+@@ -104,7 +105,9 @@ __device__ void ar(const ArArgs a) {
+                 const float z = __fmul_rn(entry(j, c), rr[j]);
+                 h = __fmaf_rn(wts[q][j], z, h);
+             }
+-            out[c] = h;
++#pragma unroll
++            for (int copy = 0; copy < Copies; ++copy)
++                out[static_cast<size_t>(copy) * a.rows * a.C + c] = h;
+         }
+     }
+ }
+@@ -115,6 +118,12 @@ extern "C" __global__ void __launch_bounds__(512) tf_ink2_loop_ar(const ink2l::A
+     ink2l::ar(a);
+ }
+ 
++#if __CUDA_ARCH__ == 1210
++extern "C" __global__ void __launch_bounds__(512) tf_ink2_loop_ar_broadcast(const ink2l::ArArgs a) {
++    ink2l::ar<3>(a);
++}
++#endif
++
+ namespace ink2l {
+ 
+ // One block handles one token and role, sharing each bank's normalization across all 12 core queries.
+@@ -390,6 +399,26 @@ extern "C" __global__ void __launch_bounds__(64)
+     ink2l::gateUp(h, m, zeta, forget, gain, out, c);
+ }
+ 
++#if __CUDA_ARCH__ == 1210
++#include "loop_gate_tiles.cuh"
++
++extern "C" __global__ void __launch_bounds__(256)
++    tf_ink2_loop_gate_down_tiles(const uint16_t* prepared, const uint16_t* down, uint16_t* zeta, int rows) {
++    ink2l::gateDownTiles(prepared, down, zeta, rows);
++}
++
++extern "C" __global__ void __launch_bounds__(256) tf_ink2_loop_messages_roles(
++    const uint16_t* bank0, const uint16_t* bank1, const float* qm, const float* qkv, float* out, int rows, float eps) {
++    ink2l::messageRoles(bank0, bank1, qm, qkv, out, rows, eps);
++}
++
++extern "C" __global__ void __launch_bounds__(128)
++    tf_ink2_loop_gate_up_tiles(const float* h, const float* m, const uint16_t* zeta,
++                               const uint16_t* forget, const uint16_t* gain, float* out, int rows) {
++    ink2l::gateUpTiles(h, m, zeta, forget, gain, out, rows);
++}
++#endif
++
+ // Mini QKV launch uses three independently normalized inputs; other kernels and cache/partial layouts are unchanged.
+ extern "C" __global__ void __launch_bounds__(256)
+     tf_ink2_loop_project_qkv(const uint16_t* __restrict__ uq, const uint16_t* __restrict__ uk,
+diff --git a/zig/src/cuda/exl3_experts.zig b/zig/src/cuda/exl3_experts.zig
+index 9f9cb0ab63..771c8c211c 100644
+--- a/zig/src/cuda/exl3_experts.zig
++++ b/zig/src/cuda/exl3_experts.zig
+@@ -49,6 +49,7 @@ pub const Layer = struct {
+ pub const Resident = struct {
+     gateup: Projection,
+     down: Projection,
++    weighted_combine: ?Function = null, // the caller consumes only the weighted row
+ 
+     pub const Projection = struct { function: Function, columns: usize, shared: u32 };
+ };
+@@ -375,7 +376,11 @@ pub const Experts = struct {
+         cb.add(i32d(d_sk));
+         cb.add(i32d(l.experts));
+         cb.add(i32d(slots));
+-        try launch_.launch(e.down_combine, .{ .grid = .{ .x = @intCast(rows), .y = @intCast(d / 128), .z = 1 }, .block = .{ .x = @intCast(32 * slots), .y = 1, .z = 1 } }, s, &cb);
++        const weighted = if (slots == 8 and ey == 0 and wts != 0) if (resident) |cfg| cfg.weighted_combine else null else null;
++        try launch_.launch(weighted orelse e.down_combine, .{
++            .grid = .{ .x = @intCast(rows), .y = @intCast(d / 128) },
++            .block = .{ .x = @intCast(32 * slots) },
++        }, s, &cb);
+     }
+ };
+ 
+diff --git a/zig/src/families/inkling2/kernels.zig b/zig/src/families/inkling2/kernels.zig
+index 914c07c126..ae299c45ee 100644
+--- a/zig/src/families/inkling2/kernels.zig
++++ b/zig/src/families/inkling2/kernels.zig
+@@ -99,6 +99,7 @@ pub const Kernels = struct {
+     prep: cuda.Function,
+     prep_fp8: cuda.Function,
+     rel_table: cuda.Function,
++    rel_table_tiles: ?cuda.Function = null,
+     attn: cuda.Function,
+     attn_fp8: cuda.Function,
+     attn_fp8_prefetch: ?cuda.Function = null,
+@@ -125,6 +126,7 @@ pub const Kernels = struct {
+             try pmod.function("tf_ink2_attn_slide_fp8"),
+         } else null;
+         if (attn_slide) |slide| try slide[0].allowDynamicShared(prompt_shared);
++        const tiled = try d.currentCapability() == 121;
+         var k: Kernels = .{
+             .mod = mod,
+             .pmod = pmod,
+@@ -134,6 +136,7 @@ pub const Kernels = struct {
+             .prep = try mod.function("tf_ink2_prep"),
+             .prep_fp8 = try mod.function("tf_ink2_prep_fp8"),
+             .rel_table = try mod.function("tf_ink2_rel_table"),
++            .rel_table_tiles = if (tiled) try mod.function("tf_ink2_rel_table_tiles") else null,
+             .attn = try mod.function("tf_ink2_attn"),
+             .attn_fp8 = try mod.function("tf_ink2_attn_fp8"),
+             .attn_fold = try mod.function("tf_ink2_attn_fold"),
+@@ -213,7 +216,12 @@ pub fn prep(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, c: Prep, raw:
+ pub fn relTable(k: *const Kernels, s: cuda.Stream, r: Rows, rel: u64, proj: u64, tab: u64) !void {
+     var a: cuda.Args = .{};
+     for ([_]u64{ rel, proj, tab }) |v| a.add(v);
+-    try go(k.rel_table, s, .{ .x = r.rows * r.heads }, 256, &a);
++    const head_rows = r.rows * r.heads;
++    if (r.rows > 128) if (k.rel_table_tiles) |f| {
++        a.add(int(head_rows));
++        return go(f, s, .{ .x = (head_rows + 7) / 8, .y = 4 }, 256, &a);
++    };
++    try go(k.rel_table, s, .{ .x = head_rows }, 256, &a);
+ }
+ 
+ /// Attention into chunk partials (`stride` a row and head; a split call's sub-chunks), then the ordered merge.
+diff --git a/zig/src/families/inkling2/loop_exl3_experts.zig b/zig/src/families/inkling2/loop_exl3_experts.zig
+index 034474deb5..166ff8793a 100644
+--- a/zig/src/families/inkling2/loop_exl3_experts.zig
++++ b/zig/src/families/inkling2/loop_exl3_experts.zig
+@@ -49,6 +49,7 @@ pub const Kernels = struct {
+                 resident = .{
+                     .gateup = .{ .function = gateup, .columns = 64, .shared = weight_shared },
+                     .down = .{ .function = down, .columns = 32, .shared = weight_shared },
++                    .weighted_combine = try main.mod.function("tf_ink2_exl3_down_combine_rows"),
+                 };
+             }
+             if (try @import("sys").environment.read(bool, "TF_INKLING2_PREFILL_EXPERTS", false))
+diff --git a/zig/src/families/inkling2/loop_math_cuda.zig b/zig/src/families/inkling2/loop_math_cuda.zig
+index 8ceb47e591..ce27373034 100644
+--- a/zig/src/families/inkling2/loop_math_cuda.zig
++++ b/zig/src/families/inkling2/loop_math_cuda.zig
+@@ -23,11 +23,15 @@ pub const ArArgs = extern struct {
+ pub const Kernels = struct {
+     mod: cuda.Module,
+     ar_fn: cuda.Function,
++    ar_broadcast: ?cuda.Function = null,
+     messages_fn: cuda.Function,
++    message_roles: ?cuda.Function = null,
+     gate_down_fn: cuda.Function,
+     gate_prepare_fn: cuda.Function,
+     gate_prepared_fn: cuda.Function,
+     gate_up_fn: cuda.Function,
++    gate_down_tiles: ?cuda.Function = null,
++    gate_up_tiles: ?cuda.Function = null,
+     project_qkv_fn: cuda.Function,
+     round_bf16_fn: cuda.Function,
+     hidden_mix_fn: cuda.Function,
+@@ -36,14 +40,19 @@ pub const Kernels = struct {
+         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
+         var mod = try cuda.Module.load(d, cuda.kernels.inkling2_loop_math);
+         errdefer mod.unload();
++        const tiled = try d.currentCapability() == 121;
+         return .{
+             .mod = mod,
+             .ar_fn = try mod.function("tf_ink2_loop_ar"),
++            .ar_broadcast = if (tiled) try mod.function("tf_ink2_loop_ar_broadcast") else null,
+             .messages_fn = try mod.function("tf_ink2_loop_messages"),
++            .message_roles = if (tiled) try mod.function("tf_ink2_loop_messages_roles") else null,
+             .gate_down_fn = try mod.function("tf_ink2_loop_gate_down"),
+             .gate_prepare_fn = try mod.function("tf_ink2_loop_gate_prepare"),
+             .gate_prepared_fn = try mod.function("tf_ink2_loop_gate_down_prepared"),
+             .gate_up_fn = try mod.function("tf_ink2_loop_gate_up"),
++            .gate_down_tiles = if (tiled) try mod.function("tf_ink2_loop_gate_down_tiles") else null,
++            .gate_up_tiles = if (tiled) try mod.function("tf_ink2_loop_gate_up_tiles") else null,
+             .project_qkv_fn = try mod.function("tf_ink2_loop_project_qkv"),
+             .round_bf16_fn = try mod.function("tf_ink2_loop_round_bf16"),
+             .hidden_mix_fn = try mod.function("tf_ink2_loop_hidden_mix"),
+@@ -73,6 +82,23 @@ pub fn ar(k: *const Kernels, s: cuda.Stream, a: ArArgs) !void {
+     try go(k.ar_fn, s, .{ .x = @intCast(a.rows) }, 512, &args);
+ }
+ 
++/// Three sliding-attention roles start with the same raw AR row.
++pub fn arRoles(k: *const Kernels, s: cuda.Stream, a: ArArgs) !void {
++    if (a.n_blocks < 0 or a.n_blocks > max_blocks or a.nq != 1 or a.rows <= 0 or a.c <= 0)
++        return error.Inkling2LoopArShape;
++    if (a.rows > 128) if (k.ar_broadcast) |f| {
++        var args: cuda.Args = .{};
++        args.add(a);
++        return go(f, s, .{ .x = @intCast(a.rows) }, 512, &args);
++    };
++    var role = a;
++    const stride = @as(u64, @intCast(a.rows)) * @as(u64, @intCast(a.c)) * @sizeOf(f32);
++    for (0..3) |_| {
++        try ar(k, s, role);
++        role.out += stride;
++    }
++}
++
+ /// Messages: BF16 banks, even/odd qm/kv FP32 queries/output; row-local q/k/v/mlp, no scratch/position/mask/cache.
+ pub fn messages(
+     k: *const Kernels,
+@@ -90,6 +116,11 @@ pub fn messages(
+     if (rows == 0 or core_layers == 0 or c == 0) return error.Inkling2LoopMessageShape;
+     var a: cuda.Args = .{};
+     for ([_]u64{ bank0_bf16, bank1_bf16, queries_qm_f32, queries_kv_f32, out_f32 }) |v| a.add(v);
++    if (rows > 128 and core_layers == 1 and c == 2304) if (k.message_roles) |f| {
++        a.add(int(rows));
++        a.add(eps);
++        return go(f, s, .{ .x = @intCast(rows) }, 256, &a);
++    };
+     for ([_]i32{ int(rows), int(core_layers), int(c) }) |v| a.add(v);
+     a.add(eps);
+     try go(k.messages_fn, s, .{ .x = @intCast(rows), .y = 4 }, 256, &a);
+@@ -153,6 +184,10 @@ pub fn gateDownPrepared(
+ 
+     var b: cuda.Args = .{};
+     for ([_]u64{ prepared, down, zeta }) |v| b.add(v);
++    if (rows > 128 and c == 2304 and prepared % 16 == 0 and down % 16 == 0) if (k.gate_down_tiles) |f| {
++        b.add(int(rows));
++        return go(f, s, .{ .x = (grid + 7) / 8, .y = rank / 8 }, 256, &b);
++    };
+     b.add(int(c));
+     try go(k.gate_prepared_fn, s, .{ .x = grid, .y = rank / 2 }, 256, &b);
+ }
+@@ -162,6 +197,10 @@ pub fn gateUp(k: *const Kernels, s: cuda.Stream, state_f32: u64, message_f32: u6
+     if (rows == 0 or c == 0) return error.Inkling2LoopGateShape;
+     var a: cuda.Args = .{};
+     for ([_]u64{ state_f32, message_f32, zeta_bf16, forget_bf16, gain_bf16, out_f32 }) |v| a.add(v);
++    if (rows > 128 and c == 2304) if (k.gate_up_tiles) |f| {
++        a.add(int(rows));
++        return go(f, s, .{ .x = @intCast((rows + 7) / 8), .y = 2304 / 128 }, 128, &a);
++    };
+     a.add(int(c));
+     try go(k.gate_up_fn, s, .{ .x = @intCast(rows), .y = @intCast((c + 63) / 64) }, 64, &a);
+ }
+diff --git a/zig/src/families/inkling2/loop_round.zig b/zig/src/families/inkling2/loop_round.zig
+index 8ee1d5eebf..da8b37f45e 100644
+--- a/zig/src/families/inkling2/loop_round.zig
++++ b/zig/src/families/inkling2/loop_round.zig
+@@ -181,7 +181,7 @@ pub fn executePrompt(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, image
+                 try loop_math.ar(&k.loop, s, m.arBlocks(blocks, partial, query, m.s.raw, 3, true, rows));
+             } else {
+                 // A sliding layer stores one query; each gated role gets its own AR result from that query.
+-                for (0..3) |role| try loop_math.ar(&k.loop, s, m.arBlocks(blocks, partial, query, m.s.raw + role * raw_stride, 1, true, rows));
++                try loop_math.arRoles(&k.loop, s, m.arBlocks(blocks, partial, query, m.s.raw, 1, true, rows));
+             }
+             for (0..3) |role| {
+                 const ctl = lw.controllers[role];
+-- 
+2.56.1
+

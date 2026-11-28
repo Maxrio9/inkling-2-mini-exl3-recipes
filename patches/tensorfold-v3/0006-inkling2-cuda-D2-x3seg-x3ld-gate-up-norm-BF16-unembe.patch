@@ -1,0 +1,2863 @@
+From 658ec454118bed4c7eb36109c34545f5b10b7665 Mon Sep 17 00:00:00 2001
+From: Maxrio9 <70799635+Maxrio9@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 15:33:13 +0100
+Subject: [PATCH 6/7] inkling2 cuda: D2
+ x3seg/x3ld/gate-up-norm/BF16-unembed/B=1-fast-path + P3
+ dense-MXFP8/8-warp-FP8-attn/coalesced-gate-up
+
+---
+ zig/kernels/cuda/exl3_experts.cu              |  44 ++-
+ zig/kernels/cuda/exl3_grouped.cuh             | 138 +++++--
+ zig/kernels/cuda/exl3_grouped_short.cuh       |  87 +++--
+ zig/kernels/cuda/exl3_linear.cu               |  37 +-
+ zig/kernels/cuda/inkling2/decode_head.cuh     |  60 ++++
+ zig/kernels/cuda/inkling2/exl3_batch.cu       |   6 +-
+ .../cuda/inkling2/exl3_prefill_mxfp8.cuh      | 339 ++++++++++++++++++
+ zig/kernels/cuda/inkling2/loop_gate_tiles.cuh |  55 ++-
+ zig/kernels/cuda/inkling2/loop_math.cu        |  56 ++-
+ zig/kernels/cuda/inkling2/prompt_attention.cu |  11 +-
+ zig/src/cuda/exl3.zig                         |  80 ++---
+ zig/src/cuda/exl3_experts.zig                 |  35 +-
+ zig/src/cuda/exl3_groups.zig                  | 137 +++++++
+ zig/src/families/inkling2/cuda_capacity.zig   |   4 +
+ zig/src/families/inkling2/dflash2_cuda.zig    |  53 ++-
+ zig/src/families/inkling2/kernels.zig         |  12 +-
+ zig/src/families/inkling2/loop_backend.zig    |  30 +-
+ .../families/inkling2/loop_exl3_experts.zig   | 218 ++++++++++-
+ zig/src/families/inkling2/loop_graphs.zig     |  14 +-
+ zig/src/families/inkling2/loop_kernels.zig    |   8 +
+ zig/src/families/inkling2/loop_lazy_head.zig  |  90 ++++-
+ zig/src/families/inkling2/loop_math_cuda.zig  |  11 +
+ .../inkling2/loop_prompt_projections.zig      |  57 +++
+ zig/src/families/inkling2/loop_round.zig      |  34 +-
+ zig/src/families/inkling2/ops.zig             |  10 +-
+ .../cuda/contract_inkling2_lazy_head.zig      |   2 +-
+ .../cuda/contract_inkling2_mini_exl3.zig      |  21 +-
+ zig/tests/cuda/inkling2_mini_d2.zig           | 208 +++++++++++
+ zig/tests/cuda/inkling2_mini_exl3_main.zig    |   2 +
+ zig/tests/cuda/inkling2_mini_verify.zig       |   2 +-
+ 30 files changed, 1631 insertions(+), 230 deletions(-)
+
+diff --git a/zig/kernels/cuda/exl3_experts.cu b/zig/kernels/cuda/exl3_experts.cu
+index c5bd915cc6..e0e3f30589 100644
+--- a/zig/kernels/cuda/exl3_experts.cu
++++ b/zig/kernels/cuda/exl3_experts.cu
+@@ -34,6 +34,16 @@ extern "C" __global__ void tf_exl3_grouped_2(tf_exl3::GroupedArgs a) {  // mul1,
+     tf_exl3::grouped_body<2, 8, 4, GROUPED_LOAD>(a, blockIdx.x, blockIdx.y, blockIdx.z);
+ }
+ 
++#if __CUDA_ARCH__ >= 1200
++extern "C" __global__ void __launch_bounds__(128, 3) tf_exl3_x3ld_16(tf_exl3::GroupedArgs a) {
++    tf_exl3::grouped_body<2, 8, 4, tf_exl3::VECTOR>(a, blockIdx.x, blockIdx.y, blockIdx.z);
++}
++
++extern "C" __global__ void __launch_bounds__(128, 2) tf_exl3_x3ld_32(tf_exl3::GroupedArgs a) {
++    tf_exl3::grouped_body<2, 4, 4, tf_exl3::VECTOR, 2>(a, blockIdx.x, blockIdx.y, blockIdx.z);
++}
++#endif
++
+ namespace tf_exl3 {
+ 
+ // Grouping in one block: distinct experts (< E) in id order, members row * 32 + slot in row order, -1 after the last.
+@@ -113,7 +123,12 @@ struct RotInArgs {
+     int k, slots, experts;
+ };
+ 
+-extern "C" __global__ void tf_exl3_experts_rot_in(const RotInArgs a) {
++template <bool Dependent>
++__device__ __forceinline__ void experts_rot_in(const RotInArgs a) {
++    if constexpr (Dependent) {
++        qmm_frag::grid_wait();
++        qmm_frag::grid_launch();
++    }
+     const int p = blockIdx.x, blk = blockIdx.y, mat = blockIdx.z;
+     const int e = a.pick[p];
+     if (e < 0 || e >= a.experts) return;
+@@ -137,6 +152,16 @@ extern "C" __global__ void tf_exl3_experts_rot_in(const RotInArgs a) {
+     for (int j = 0; j < 4; ++j) o[j] = __float2half_rn(v[j] * HAD_SCALE);
+ }
+ 
++extern "C" __global__ void tf_exl3_experts_rot_in(const RotInArgs a) {
++    experts_rot_in<false>(a);
++}
++
++#if __CUDA_ARCH__ >= 1200
++extern "C" __global__ void tf_exl3_x3ld_rot_in(const RotInArgs a) {
++    experts_rot_in<true>(a);
++}
++#endif
++
+ // Program (slot, 128-block of the width): splits summed in order, rotated, * svh, SwiGLU (0: bf16, 1: fp32), then Xd.
+ struct GateUpArgs {
+     const float* z; // [(mat * sk + split) * P + p] * N + col
+@@ -209,7 +234,12 @@ struct CappedArgs {
+     float gate_cap, up_cap;
+ };
+ 
+-extern "C" __global__ void tf_exl3_gateup_capped(const CappedArgs c) {
++template <bool Dependent>
++__device__ __forceinline__ void gateup_capped(const CappedArgs c) {
++    if constexpr (Dependent) {
++        qmm_frag::grid_wait();
++        qmm_frag::grid_launch();
++    }
+     const GateUpArgs& a = c.g;
+     const int p = blockIdx.x, blk = blockIdx.y;
+     const int e = a.pick[p];
+@@ -231,6 +261,16 @@ extern "C" __global__ void tf_exl3_gateup_capped(const CappedArgs c) {
+     gateup_store(a, p, n, lane, v);
+ }
+ 
++extern "C" __global__ void tf_exl3_gateup_capped(const CappedArgs c) {
++    gateup_capped<false>(c);
++}
++
++#if __CUDA_ARCH__ >= 1200
++extern "C" __global__ void tf_exl3_x3ld_gateup(const CappedArgs c) {
++    gateup_capped<true>(c);
++}
++#endif
++
+ // Program (member row, 128-block of the width): down epilogue and combine in one launch, the same bits as the two.
+ struct DownArgs {
+     const float* z; // [split * P + p] * D + col
+diff --git a/zig/kernels/cuda/exl3_grouped.cuh b/zig/kernels/cuda/exl3_grouped.cuh
+index f838801ca6..9ccb729bed 100644
+--- a/zig/kernels/cuda/exl3_grouped.cuh
++++ b/zig/kernels/cuda/exl3_grouped.cuh
+@@ -24,7 +24,7 @@ struct GroupedArgs {
+ };
+ 
+ // How a warp reads its k tiles: main's loop, or a tile ahead (sm_120 up); SKIP and STALE are the contract's faults.
+-enum Load : int { PLAIN = 0, AHEAD = 1, SKIP = 2, STALE = 3 };
++enum Load : int { PLAIN = 0, AHEAD = 1, SKIP = 2, STALE = 3, VECTOR = 4 };
+ 
+ // One warp's k tiles [kt0, kt0 + nkt) of an expert matrix for MT 16-member tiles: per-lane loads, the shared decode.
+ template <int CB, int K2, int NT, int LOAD, int MT = 1>
+@@ -84,6 +84,89 @@ __device__ __forceinline__ void warp_tiles(const uint32_t* T, int ntiles, int kt
+     }
+ }
+ 
++// x3ld's coalesced loads, two K steps in flight through warp-local staging.
++template <int K2, int NT>
++struct WarpTrellis {
++    static constexpr int TW = tile_words<K2>(), LW = lane_words<K2>(), PD = 2;
++    static constexpr int Vecs = (NT * TW + 127) / 128;
++    uint4 ring[PD][Vecs];
++    const uint32_t* tile;
++    size_t stride;
++    uint32_t* stage;
++    int lane;
++
++    __device__ __forceinline__ void issue(int d, int k) {
++#pragma unroll
++        for (int v = 0; v < Vecs; ++v) {
++            const int off = v * 128 + lane * 4;
++            if (off < NT * TW)
++                ring[d][v] = tf_common::ld_nc(reinterpret_cast<const uint4*>(tile + k * stride + off));
++        }
++    }
++
++    __device__ __forceinline__ void gather(int d, int k, int nkt, uint32_t (&words)[NT][LW]) {
++        __syncwarp();
++#pragma unroll
++        for (int v = 0; v < Vecs; ++v) {
++            const int off = v * 128 + lane * 4;
++            if (off < NT * TW) *reinterpret_cast<uint4*>(stage + off) = ring[d][v];
++        }
++        if (k + PD < nkt) issue(d, k + PD);
++        __syncwarp();
++        int word, offset;
++        lane_start<K2>(lane, word, offset);
++#pragma unroll
++        for (int j = 0; j < NT; ++j)
++#pragma unroll
++            for (int l = 0; l < LW; ++l) words[j][l] = stage[j * TW + (word + l) % TW];
++    }
++
++    __device__ __forceinline__ void begin(int nkt) {
++#pragma unroll
++        for (int d = 0; d < PD; ++d) if (d < nkt) issue(d, d);
++        qmm_frag::grid_wait();
++    }
++};
++
++template <int K2, int NT, int MT>
++__device__ __forceinline__ void vector_tiles(const uint32_t* T, int ntiles, int kt0, int nkt, int nt0,
++        const half* (&x0)[MT], const half* (&x1)[MT], const int (&r0)[MT], const int (&r1)[MT],
++        int lane, uint32_t* stage, float (&acc)[MT][NT][2][4]) {
++    using Trellis = WarpTrellis<K2, NT>;
++    constexpr int TW = Trellis::TW, LW = Trellis::LW;
++    Trellis weights{ {}, T + (static_cast<size_t>(kt0) * ntiles + nt0) * TW,
++                     static_cast<size_t>(ntiles) * TW, stage, lane };
++    weights.begin(nkt);
++    for (int base = 0; base < nkt; base += Trellis::PD) {
++#pragma unroll
++        for (int d = 0; d < Trellis::PD; ++d) {
++            const int step = base + d;
++            if (step >= nkt) break;
++            uint32_t words[NT][LW];
++            weights.gather(d, step, nkt, words);
++            const int k = (kt0 + step) * 16;
++            uint32_t a[MT][4];
++#pragma unroll
++            for (int m = 0; m < MT; ++m) {
++                a[m][0] = r0[m] >= 0 ? *reinterpret_cast<const uint32_t*>(x0[m] + k) : 0u;
++                a[m][1] = r1[m] >= 0 ? *reinterpret_cast<const uint32_t*>(x1[m] + k) : 0u;
++                a[m][2] = r0[m] >= 0 ? *reinterpret_cast<const uint32_t*>(x0[m] + k + 8) : 0u;
++                a[m][3] = r1[m] >= 0 ? *reinterpret_cast<const uint32_t*>(x1[m] + k + 8) : 0u;
++            }
++#pragma unroll
++            for (int j = 0; j < NT; ++j) {
++                uint32_t b0[2], b1[2];
++                decode_lane<K2, CB_MUL1>(words[j], lane, b0, b1);
++#pragma unroll
++                for (int m = 0; m < MT; ++m) {
++                    mma16816(acc[m][j][0], a[m], b0);
++                    mma16816(acc[m][j][1], a[m], b1);
++                }
++            }
++        }
++    }
++}
++
+ // Program (expert u, n block, split, member tile): 16 MT members times W_q over the split's K range, in warp order.
+ template <int CB, int NT, int W, int LOAD, int MT = 1>
+ __device__ __forceinline__ void grouped_body(const GroupedArgs a, int u, int nblock, int zz) {
+@@ -140,29 +223,40 @@ __device__ __forceinline__ void grouped_body(const GroupedArgs a, int u, int nbl
+                 for (int c = 0; c < 4; ++c) acc[m][i][h][c] = 0.f;
+ 
+     __shared__ __align__(16) float red[W][M][NT * 16];
+-    switch (k2) {
++    if constexpr (LOAD == VECTOR) {
++        __shared__ __align__(16) uint32_t stages[W][NT * tile_words<8>()];
++        uint32_t* stage = stages[warp];
++        switch (k2) {
++            case 6: vector_tiles<6, NT, MT>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0, r1, lane, stage, acc); break;
++            case 7: vector_tiles<7, NT, MT>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0, r1, lane, stage, acc); break;
++            case 8: vector_tiles<8, NT, MT>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0, r1, lane, stage, acc); break;
++            default: __trap();
++        }
++    } else {
++        switch (k2) {
+ #define TF_EXL3X_CASE(K2_)                                                                                   \
+-    case K2_:                                                                                                \
+-        warp_tiles<CB, K2_, NT, LOAD, MT>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0, r1, lane, acc);       \
+-        break;
+-        TF_EXL3X_CASE(2)
+-        TF_EXL3X_CASE(3)
+-        TF_EXL3X_CASE(4)
+-        TF_EXL3X_CASE(5)
+-        TF_EXL3X_CASE(6)
+-        TF_EXL3X_CASE(7)
+-        TF_EXL3X_CASE(8)
+-        TF_EXL3X_CASE(9)
+-        TF_EXL3X_CASE(10)
+-        TF_EXL3X_CASE(11)
+-        TF_EXL3X_CASE(12)
+-        TF_EXL3X_CASE(13)
+-        TF_EXL3X_CASE(14)
+-        TF_EXL3X_CASE(15)
+-        TF_EXL3X_CASE(16)
++        case K2_:                                                                                                \
++            warp_tiles<CB, K2_, NT, LOAD, MT>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0, r1, lane, acc);       \
++            break;
++            TF_EXL3X_CASE(2)
++            TF_EXL3X_CASE(3)
++            TF_EXL3X_CASE(4)
++            TF_EXL3X_CASE(5)
++            TF_EXL3X_CASE(6)
++            TF_EXL3X_CASE(7)
++            TF_EXL3X_CASE(8)
++            TF_EXL3X_CASE(9)
++            TF_EXL3X_CASE(10)
++            TF_EXL3X_CASE(11)
++            TF_EXL3X_CASE(12)
++            TF_EXL3X_CASE(13)
++            TF_EXL3X_CASE(14)
++            TF_EXL3X_CASE(15)
++            TF_EXL3X_CASE(16)
+ #undef TF_EXL3X_CASE
+-        default:
+-            __trap();
++            default:
++                __trap();
++        }
+     }
+ 
+ #pragma unroll
+diff --git a/zig/kernels/cuda/exl3_grouped_short.cuh b/zig/kernels/cuda/exl3_grouped_short.cuh
+index 376fbc576b..2a028c6cf0 100644
+--- a/zig/kernels/cuda/exl3_grouped_short.cuh
++++ b/zig/kernels/cuda/exl3_grouped_short.cuh
+@@ -44,6 +44,38 @@ __device__ __forceinline__ void short_tiles(const uint32_t* trellis, int nt0, in
+     }
+ }
+ 
++template <int K2>
++__device__ __forceinline__ void short_vector_tiles(const uint32_t* T, int nt0, int stride, int kt0, int nkt,
++        const half* x, int lane, uint32_t* stage, float (&acc)[SHORT_NT][4]) {
++    using Trellis = WarpTrellis<K2, SHORT_NT>;
++    constexpr int TW = Trellis::TW, LW = Trellis::LW;
++    Trellis weights{ {}, T + (static_cast<size_t>(kt0) * stride + nt0) * TW,
++                     static_cast<size_t>(stride) * TW, stage, lane };
++    weights.begin(nkt);
++    for (int base = 0; base < nkt; base += Trellis::PD) {
++#pragma unroll
++        for (int d = 0; d < Trellis::PD; ++d) {
++            const int k = base + d;
++            if (k >= nkt) break;
++            uint32_t words[SHORT_NT][LW];
++            weights.gather(d, k, nkt, words);
++            uint32_t b[2] = {};
++            if (x) {
++                b[0] = *reinterpret_cast<const uint32_t*>(x + k * 16);
++                b[1] = *reinterpret_cast<const uint32_t*>(x + k * 16 + 8);
++            }
++#pragma unroll
++            for (int j = 0; j < SHORT_NT; ++j) {
++                uint32_t lo[2], hi[2];
++                decode_lane<K2, CB_MUL1>(words[j], lane, lo, hi);
++                const uint32_t a[4] = {lo[0], hi[0], lo[1], hi[1]};
++                mma16816(acc[j], a, b);
++            }
++        }
++    }
++}
++
++template <bool Vector = false>
+ __device__ __forceinline__ void grouped_short(const GroupedArgs a, int item, int nblock, int z) {
+     if (item >= a.ucount[0]) return;
+     const int* plan = a.uids + 3 * item;
+@@ -64,30 +96,41 @@ __device__ __forceinline__ void grouped_short(const GroupedArgs a, int item, int
+         x = (mat ? a.x1 : a.x0) + (size_t)row * a.k + kt0 * 16 + 2 * t;
+     }
+     float acc[SHORT_NT][4] = {};
+-    switch (k2) {
+-#define TF_EXL3_SHORT(K2) case K2: short_tiles<K2>(trellis, nt0, stride, kt0, per_warp, x, lane, acc); break;
+-        TF_EXL3_SHORT(2)
+-        TF_EXL3_SHORT(3)
+-        TF_EXL3_SHORT(4)
+-        TF_EXL3_SHORT(5)
+-        TF_EXL3_SHORT(6)
+-        TF_EXL3_SHORT(7)
+-        TF_EXL3_SHORT(8)
+-        TF_EXL3_SHORT(9)
+-        TF_EXL3_SHORT(10)
+-        TF_EXL3_SHORT(11)
+-        TF_EXL3_SHORT(12)
+-        TF_EXL3_SHORT(13)
+-        TF_EXL3_SHORT(14)
+-        TF_EXL3_SHORT(15)
+-        TF_EXL3_SHORT(16)
+-#undef TF_EXL3_SHORT
+-        default: __trap();
+-    }
+-
+     constexpr int COLS = SHORT_NT * 16;
+     // Pad the member stride so the ordered K reduction can read by column.
+-    __shared__ float red[SHORT_WARPS][COLS][SHORT_ROWS + 1];
++    __shared__ __align__(16) float red[SHORT_WARPS][COLS][SHORT_ROWS + 1];
++    if constexpr (Vector) {
++        __shared__ __align__(16) uint32_t stages[SHORT_WARPS][SHORT_NT * tile_words<8>()];
++        uint32_t* stage = stages[warp];
++        switch (k2) {
++            case 6: short_vector_tiles<6>(trellis, nt0, stride, kt0, per_warp, x, lane, stage, acc); break;
++            case 7: short_vector_tiles<7>(trellis, nt0, stride, kt0, per_warp, x, lane, stage, acc); break;
++            case 8: short_vector_tiles<8>(trellis, nt0, stride, kt0, per_warp, x, lane, stage, acc); break;
++            default: __trap();
++        }
++    } else {
++        switch (k2) {
++#define TF_EXL3_SHORT(K2) case K2: short_tiles<K2>(trellis, nt0, stride, kt0, per_warp, x, lane, acc); break;
++            TF_EXL3_SHORT(2)
++            TF_EXL3_SHORT(3)
++            TF_EXL3_SHORT(4)
++            TF_EXL3_SHORT(5)
++            TF_EXL3_SHORT(6)
++            TF_EXL3_SHORT(7)
++            TF_EXL3_SHORT(8)
++            TF_EXL3_SHORT(9)
++            TF_EXL3_SHORT(10)
++            TF_EXL3_SHORT(11)
++            TF_EXL3_SHORT(12)
++            TF_EXL3_SHORT(13)
++            TF_EXL3_SHORT(14)
++            TF_EXL3_SHORT(15)
++            TF_EXL3_SHORT(16)
++#undef TF_EXL3_SHORT
++            default: __trap();
++        }
++    }
++
+ #pragma unroll
+     for (int j = 0; j < SHORT_NT; ++j) {
+         const int col = j * 16 + g, member = 2 * t;
+diff --git a/zig/kernels/cuda/exl3_linear.cu b/zig/kernels/cuda/exl3_linear.cu
+index f39b2c10dc..d101194266 100644
+--- a/zig/kernels/cuda/exl3_linear.cu
++++ b/zig/kernels/cuda/exl3_linear.cu
+@@ -141,7 +141,7 @@ extern "C" __global__ void __launch_bounds__(128) tf_exl3_rot_group(RotGroupArgs
+ 
+ 
+ // One program: (N / 128) * SK blocks, split-major like a (N / 128, SK) grid, WK warps each.
+-template <int K2, int CB, int WK>
++template <int K2, int CB, int WK, bool Segmented = false>
+ __device__ __forceinline__ void linear_body(const LinearArgs& a, int bid) {
+     constexpr int TW = tile_words<K2>(), LW = lane_words<K2>();
+     constexpr bool PF = K2 <= 12;                             // the next k step's words load while this one decodes
+@@ -159,7 +159,7 @@ __device__ __forceinline__ void linear_body(const LinearArgs& a, int bid) {
+     const int col0 = nb * 128;
+ 
+     // (prefetching the first k steps to L2 before the wait measured a millisecond slower a token on GB10)
+-    pdl_wait();
++    if constexpr (!Segmented) pdl_wait();
+ 
+     for (int m0 = 0, pass = 0; m0 < M; m0 += 16, ++pass) {
+         const int R = imin(16, M - m0);
+@@ -178,7 +178,8 @@ __device__ __forceinline__ void linear_body(const LinearArgs& a, int bid) {
+         const half* x1 = static_cast<const half*>(a.xh) + (size_t)r1 * K;
+         const uint32_t* tile = tiles + (size_t)kt0 * a.stride_k;
+         uint32_t cur[PF ? SR : 1], nxt[PF ? SR : 1];
+-        if constexpr (PF) load_step<K2>(tile, lane, cur);     // the weights do not wait for the previous kernel
++        if constexpr (PF) load_step<K2>(tile, lane, cur);
++        if constexpr (Segmented) { if (m0 == 0) pdl_wait(); }
+ 
+         // x's fragments of k step kt: rows g (and g + 8): [0] [2] k 2t.., 2t + 8..; [1] [3] the same of row g + 8
+         auto load_x = [&](int kt, uint32_t (&u)[4]) {
+@@ -210,7 +211,7 @@ __device__ __forceinline__ void linear_body(const LinearArgs& a, int bid) {
+             }
+         }
+ 
+-        if (m0 == 0) pdl_trigger();                  // the next kernel may launch: only the reduction is left
++        if (Segmented ? m0 + 16 >= M : m0 == 0) pdl_trigger();
+         // the warps' sums, added in warp order, rows 0-7 of the pass and then rows 8-15
+         for (int rlo = 0; rlo < R; rlo += 8) {
+             const int rn = imin(R - rlo, 8);
+@@ -279,6 +280,34 @@ __device__ __forceinline__ void linear_body(const LinearArgs& a, int bid) {
+     }
+ }
+ 
++// Segment z owns its inputs; x indexes its original split-major grid.
++struct RotSegments { RotInArgs rot[4]; };
++struct LinearSegments { LinearArgs lin[4]; int halves[4]; };
++
++extern "C" __global__ void __launch_bounds__(128) tf_exl3_seg_rot_in(const RotSegments tab) {
++    const RotInArgs& r = tab.rot[blockIdx.z];
++    rot_in_body(r.x, r.x_dtype, r.suh, r.xh, r.k);
++}
++
++template <int WK>
++__device__ __forceinline__ void seg_linear(const LinearSegments& tab) {
++    const LinearArgs& a = tab.lin[blockIdx.z];
++    if (blockIdx.x >= static_cast<unsigned>((a.n >> 7) * a.sk)) return;
++    switch (tab.halves[blockIdx.z]) {
++        case 8: linear_body<8, 2, WK, true>(a, blockIdx.x); break;
++        case 10: linear_body<10, 2, WK, true>(a, blockIdx.x); break;
++        case 12: linear_body<12, 2, WK, true>(a, blockIdx.x); break;
++    }
++}
++
++extern "C" __global__ void __launch_bounds__(128, 2) tf_exl3_seg_linear_4(const LinearSegments tab) {
++    seg_linear<4>(tab);
++}
++
++extern "C" __global__ void __launch_bounds__(256, 1) tf_exl3_seg_linear_8(const LinearSegments tab) {
++    seg_linear<8>(tab);
++}
++
+ // 17-128 rows (mid-M): a program decodes each k step's tiles once for P 16-row passes, in linear_body's order and bits.
+ template <int K2, int CB, int WK, int P>
+ __device__ __forceinline__ void linear_mpg_body(LinearArgs a) {
+diff --git a/zig/kernels/cuda/inkling2/decode_head.cuh b/zig/kernels/cuda/inkling2/decode_head.cuh
+index 9b047ed078..fb52bdf04a 100644
+--- a/zig/kernels/cuda/inkling2/decode_head.cuh
++++ b/zig/kernels/cuda/inkling2/decode_head.cuh
+@@ -3,6 +3,7 @@
+ // Adapted from MiaAI-Lab patch 0008 for Mini's row-major BF16 head and E4M3 qmmf proxy.
+ #pragma once
+ #include <cuda_fp8.h>
++#include <cub/block/block_radix_sort.cuh>
+ 
+ // Same selected IDs, pick order, FP32 sum and division as tf_ink2_topk.
+ extern "C" __global__ void __launch_bounds__(128) tf_ink2_topk_warp(
+@@ -196,6 +197,65 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2_lazy_floor(
+     if (lane == 0) atomicMax(floor + row, lower);
+ }
+ 
++// A global top-k lower bound is in the union of the tiles' top-k lower bounds.
++extern "C" __global__ void __launch_bounds__(256) tf_ink2_lazy_floor_topk(
++    const float* __restrict__ logits, const float* __restrict__ coeff, const float* __restrict__ norm,
++    uint16_t* __restrict__ parts, int vocab, int k) {
++    constexpr int Items = 8;
++    using Sort = cub::BlockRadixSort<unsigned, 256, Items>;
++    __shared__ typename Sort::TempStorage temp;
++    const int row = blockIdx.y;
++    const float n = norm[row];
++    if (!isfinite(n)) return;
++    const float* values = logits + static_cast<size_t>(row) * vocab;
++    unsigned keys[Items];
++#pragma unroll
++    for (int i = 0; i < Items; ++i) {
++        const int v = (blockIdx.x * Items + i) * 256 + threadIdx.x;
++        keys[i] = ink2h::kNegativeInf;
++        if (v < vocab) {
++            const float z = values[v];
++            if (isfinite(z)) keys[i] = ink2h::rank(tobf(__fsub_rd(z, ink2h::error(coeff[v], n))));
++        }
++    }
++    Sort(temp).SortDescendingBlockedToStriped(keys, 0, 16);
++    if (threadIdx.x < k)
++        parts[(static_cast<size_t>(row) * gridDim.x + blockIdx.x) * k + threadIdx.x] = keys[0];
++}
++
++extern "C" __global__ void __launch_bounds__(256) tf_ink2_lazy_floor_merge(
++    const uint16_t* __restrict__ parts, const float* __restrict__ norm, unsigned* __restrict__ floor,
++    int tiles, int k) {
++    const int row = blockIdx.x;
++    if (!isfinite(norm[row])) return;
++    const int count = tiles * k, t = threadIdx.x;
++    const uint16_t* values = parts + static_cast<size_t>(row) * count;
++    __shared__ int hist[256], high, rank;
++    hist[t] = 0;
++    __syncthreads();
++    for (int i = t; i < count; i += 256) atomicAdd(hist + (values[i] >> 8), 1);
++    __syncthreads();
++    if (t == 0) {
++        int r = k, h = 255;
++        for (; hist[h] < r; --h) r -= hist[h];
++        high = h;
++        rank = r;
++    }
++    __syncthreads();
++    hist[t] = 0;
++    __syncthreads();
++    for (int i = t; i < count; i += 256) {
++        const unsigned v = values[i];
++        if (v >> 8 == high) atomicAdd(hist + (v & 255), 1);
++    }
++    __syncthreads();
++    if (t == 0) {
++        int r = rank, l = 255;
++        for (; hist[l] < r; --l) r -= hist[l];
++        floor[row] = (high << 8) | l;
++    }
++}
++
+ extern "C" __global__ void __launch_bounds__(256) tf_ink2_lazy_select(
+     float* __restrict__ logits, const float* __restrict__ coeff, const float* __restrict__ norm,
+     const unsigned* __restrict__ floor, const uint16_t* __restrict__ cutoffs, int vocab,
+diff --git a/zig/kernels/cuda/inkling2/exl3_batch.cu b/zig/kernels/cuda/inkling2/exl3_batch.cu
+index 2b23c668a1..eb2ab914b2 100644
+--- a/zig/kernels/cuda/inkling2/exl3_batch.cu
++++ b/zig/kernels/cuda/inkling2/exl3_batch.cu
+@@ -2,12 +2,16 @@
+ #include "exl3_grouped_prefill.cuh"
+ #include "exl3_grouped_short.cuh"
+ #include "exl3_resident.cuh"
+-#include "exl3_prefill_gm.cuh"
++#include "exl3_prefill_mxfp8.cuh"
+ 
+ extern "C" __global__ void tf_exl3_grouped_short_2(tf_exl3::GroupedArgs a) {
+     tf_exl3::grouped_short(a, blockIdx.x, blockIdx.y, blockIdx.z);
+ }
+ 
++extern "C" __global__ void __launch_bounds__(128, 3) tf_exl3_x3ld_8(tf_exl3::GroupedArgs a) {
++    tf_exl3::grouped_short<true>(a, blockIdx.x, blockIdx.y, blockIdx.z);
++}
++
+ template <bool Mini4>
+ __device__ __forceinline__ void prefill_stripes(const tf_exl3::GroupedArgs a) {
+ #pragma unroll 1
+diff --git a/zig/kernels/cuda/inkling2/exl3_prefill_mxfp8.cuh b/zig/kernels/cuda/inkling2/exl3_prefill_mxfp8.cuh
+new file mode 100644
+index 0000000000..deee2e0621
+--- /dev/null
++++ b/zig/kernels/cuda/inkling2/exl3_prefill_mxfp8.cuh
+@@ -0,0 +1,339 @@
++// A layer's EXL3 tiles are converted once to the register layout of m16n8k32.
++#pragma once
++
++#include "exl3_prefill_gm.cuh"
++
++namespace ink2_mx {
++
++constexpr int BM = 128, BN = 128, THREADS = 256;
++constexpr int TILE_BYTES = 32 * sizeof(uint4) + 16 * sizeof(uint8_t);
++constexpr int DEQUANT_WARPS = 4;
++
++struct ExpertWeights {
++    const uint32_t* const* t0;
++    const uint32_t* const* t1;
++    const int* k2_0;
++    const int* k2_1;
++    uint8_t* weights;
++    int experts, k, n;
++};
++
++struct DenseWeights {
++    const uint32_t* strips;
++    uint8_t* weights;
++    int64_t stride_k, stride_nb;
++    int k, n, k2;
++};
++
++struct DenseRotate {
++    const __nv_bfloat16* x;
++    const half* suh;
++    uint8_t* xh;
++    int m, k;
++};
++
++struct DenseProject {
++    const uint8_t* xh;
++    const uint8_t* weights;
++    const half* svh;
++    const half* bias;
++    __nv_bfloat16* out;
++    int m, k, n;
++};
++
++#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
++using ink2_gm::D;
++using ink2_gm::I;
++using ink2_gm::HAD_SCALE;
++using ink2_gm::fwht128;
++
++__device__ __forceinline__ void pack_tile(uint8_t* dst, const uint32_t* src, int stride, int width, int lane) {
++    uint32_t lo[4], hi[4], a[4];
++    const ink2_gm::DecodeMap map(width, lane);
++    ink2_gm::decode(src, map, lo);
++    ink2_gm::decode(src + stride, map, hi);
++    const uint32_t scale = ink2_gm::quantize_weight(lo, hi, lane & 3, a);
++    reinterpret_cast<uint4*>(dst)[lane] = make_uint4(a[0], a[1], a[2], a[3]);
++    if (lane % 4 < 2) dst[32 * sizeof(uint4) + 2 * (lane / 4) + lane % 4] = uint8_t(scale);
++}
++
++__device__ void dequant_experts(const ExpertWeights& a) {
++    const int n16 = a.n / 16, k32 = a.k / 32;
++    const int expert = blockIdx.y, mat = blockIdx.z;
++    const int tile = blockIdx.x * DEQUANT_WARPS + threadIdx.x / 32;
++    if (tile >= n16 * k32) return;
++    const int width = (mat ? a.k2_1 : a.k2_0)[expert], words = 4 * width;
++    const uint32_t* src = (mat ? a.t1 : a.t0)[expert];
++    const size_t dst = (size_t(mat * a.experts + expert) * n16 * k32 + tile) * TILE_BYTES;
++    const int input_tile = (tile / n16 * 2) * n16 + tile % n16;
++    pack_tile(a.weights + dst, src + input_tile * words, n16 * words, width, threadIdx.x % 32);
++}
++
++__device__ void dequant_dense(const DenseWeights& a) {
++    const int n16 = a.n / 16;
++    const int tile = blockIdx.x * DEQUANT_WARPS + threadIdx.x / 32;
++    if (tile >= n16 * (a.k / 32)) return;
++    const int col = tile % n16;
++    const uint32_t* src = a.strips + (col / 8) * a.stride_nb + (2 * (tile / n16)) * a.stride_k +
++                          (col % 8) * (4 * a.k2);
++    pack_tile(a.weights + size_t(tile) * TILE_BYTES, src, a.stride_k, a.k2, threadIdx.x % 32);
++}
++
++__device__ void rotate_dense(const DenseRotate& a) {
++    const int row = blockIdx.y, col = blockIdx.x * BN, lane = threadIdx.x;
++    const size_t at = size_t(row) * a.k + col;
++    float v[4];
++#pragma unroll
++    for (int j = 0; j < 4; ++j) {
++        const int c = 4 * lane + j;
++        v[j] = __bfloat162float(a.x[at + c]) * __half2float(a.suh[col + c]);
++    }
++    fwht128(v, lane);
++    ink2_gm::store_mx(a.xh + at, a.xh + size_t(a.m) * a.k + at / 32, v, lane);
++}
++
++template <int MATS>
++struct Config {
++    static constexpr int ROWS = MATS == 2 ? 64 : BM;
++    static constexpr int MTL = MATS, WPM = 8 / MATS;
++    static constexpr int X = ROWS * 32, W = (BN / 16) * TILE_BYTES, MAT = X + W + ROWS;
++    static constexpr int ER = 32, LDE = BN + 4, STAGE = MATS * MAT, STAGES = 3;
++};
++
++template <int MATS>
++__device__ __forceinline__ void load_stage(uint8_t* stage, const uint8_t* x0, const uint8_t* x1,
++                                          const uint8_t* weights, const int* members, int cnt, int rows,
++                                          int k, int n, int step, int col, int expert, int experts) {
++    using C = Config<MATS>;
++    const int tid = threadIdx.x;
++    const int mat_x = tid / (C::ROWS * 2), row = tid / 2 % C::ROWS, chunk = tid % 2;
++    const int pair = members ? members[row] : (row < cnt ? int(blockIdx.x) * BM + row : -1);
++    const uint8_t* x = mat_x ? x1 : x0;
++    uint8_t* dest = stage + mat_x * C::MAT;
++    const uint8_t* src = pair < 0 ? x : x + size_t(pair) * k + step * 32 + chunk * 16;
++    tf_common::cp16z(dest + row * 32 + 16 * (chunk ^ ink2_gm::swizzle(row)), src, pair >= 0);
++    if (chunk == 0)
++        dest[C::X + C::W + row] = pair < 0 ? 127 : x[size_t(rows) * k + size_t(pair) * (k / 32) + step];
++
++#pragma unroll
++    for (int mat = 0; mat < MATS; ++mat) {
++        uint8_t* dst = stage + mat * C::MAT;
++        const size_t base = size_t(mat * experts + expert) * (k / 32) + step;
++        const uint8_t* w = weights + (base * (n / 16) + col * (BN / 16)) * TILE_BYTES;
++        for (int off = tid * 16; off < C::W; off += THREADS * 16)
++            tf_common::cp16(dst + C::X + off, w + off);
++    }
++    tf_common::cp_commit();
++}
++
++template <int MATS>
++__device__ __forceinline__ void multiply(const uint8_t* stage, int warp, int lane, int n8,
++                                        float (&acc)[MATS][Config<MATS>::ROWS / 8][4]) {
++    using C = Config<MATS>;
++    const uint8_t* x = stage + (warp / C::WPM) * C::MAT;
++    const uint8_t* w = x + C::X + (warp % C::WPM) * C::MTL * TILE_BYTES;
++    uint32_t a[MATS][4], sfa[MATS];
++#pragma unroll
++    for (int m = 0; m < MATS; ++m) {
++        const uint8_t* tile = w + m * TILE_BYTES;
++        const uint4 v = reinterpret_cast<const uint4*>(tile)[lane];
++        a[m][0] = v.x;
++        a[m][1] = v.y;
++        a[m][2] = v.z;
++        a[m][3] = v.w;
++        sfa[m] = tile[32 * sizeof(uint4) + 2 * (lane / 4) + min(lane % 4, 1)];
++    }
++    const int g = lane / 4, t = lane % 4;
++#pragma unroll
++    for (int r = 0; r < C::ROWS / 8; ++r) {
++        if (r < n8) {
++            const int row = r * 8 + g;
++            const auto* p = reinterpret_cast<const uint32_t*>(x + row * 32);
++            const int sw = ink2_gm::swizzle(row);
++            const uint32_t b[2]{p[4 * sw + t], p[4 * (1 ^ sw) + t]};
++            const uint32_t sfb = x[C::X + C::W + row];
++#pragma unroll
++            for (int m = 0; m < MATS; ++m) ink2_gm::mma_mxfp8(acc[m][r], a[m], b, sfa[m], sfb);
++        }
++    }
++}
++
++template <int MATS>
++__device__ __forceinline__ void gemm(uint8_t* ring, const uint8_t* x0, const uint8_t* x1, const uint8_t* weights,
++                                    const int* members, int cnt, int rows, int k, int n, int col,
++                                    int expert, int experts, float (&acc)[MATS][Config<MATS>::ROWS / 8][4]) {
++    using C = Config<MATS>;
++    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, steps = k / 32;
++    for (int s = 0; s < C::STAGES - 1; ++s)
++        load_stage<MATS>(ring + s * C::STAGE, x0, x1, weights, members, cnt, rows, k, n, s, col, expert, experts);
++    tf_common::cp_wait<1>();
++    __syncthreads();
++    for (int s = 0; s < steps; ++s) {
++        const int next = s + C::STAGES - 1;
++        if (next < steps)
++            load_stage<MATS>(ring + next % C::STAGES * C::STAGE, x0, x1, weights, members, cnt,
++                             rows, k, n, next, col, expert, experts);
++        else
++            tf_common::cp_commit();
++        multiply<MATS>(ring + s % C::STAGES * C::STAGE, warp, lane, (cnt + 7) / 8, acc);
++        tf_common::cp_wait<1>();
++        __syncthreads();
++    }
++}
++
++template <int MATS>
++__device__ __forceinline__ void scatter(float* ep, int part, const float (&acc)[MATS][Config<MATS>::ROWS / 8][4]) {
++    using C = Config<MATS>;
++    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, t = lane % 4;
++    const int mat = warp / C::WPM, col = warp % C::WPM * C::MTL * 16;
++#pragma unroll
++    for (int r = 0; r < C::ER / 8; ++r) {
++        float* p = ep + (mat * C::ER + 8 * r + 2 * t) * C::LDE + col + g;
++#pragma unroll
++        for (int m = 0; m < C::MTL; ++m) {
++            const float* d = acc[m][part * (C::ER / 8) + r];
++            p[16 * m] = d[0];
++            p[16 * m + C::LDE] = d[1];
++            p[16 * m + 8] = d[2];
++            p[16 * m + C::LDE + 8] = d[3];
++        }
++    }
++    __syncthreads();
++}
++
++__device__ __forceinline__ void rotated_row(const float* src, int lane, float (&v)[4]) {
++    const float4 p = *reinterpret_cast<const float4*>(src + 4 * lane);
++    v[0] = p.x;
++    v[1] = p.y;
++    v[2] = p.z;
++    v[3] = p.w;
++    fwht128(v, lane);
++}
++
++template <int MATS>
++__device__ __forceinline__ void grouped(const ink2_gm::ProjectArgs& a, const uint8_t* weights,
++                                       uint8_t* ring, int* members) {
++    using C = Config<MATS>;
++    constexpr int K = MATS == 2 ? D : I, N = MATS == 2 ? I : D;
++    const int item = blockIdx.x, col = blockIdx.y;
++    if (item >= a.counts[0]) return;
++    const int expert = a.items[3 * item];
++    if (expert >= a.experts) return;
++    const int first = blockIdx.z * C::ROWS;
++    const int off = a.items[3 * item + 1] + first, cnt = min(C::ROWS, a.items[3 * item + 2] - first);
++    if (cnt <= 0) return;
++    const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
++    if (tid < C::ROWS) members[tid] = tid < cnt ? a.members[off + tid] : -1;
++    __syncthreads();
++    float acc[MATS][C::ROWS / 8][4] = {};
++    gemm<MATS>(ring, a.x0, a.x1, weights, members, cnt, a.pairs, K, N, col, expert, a.experts, acc);
++
++    float* ep = reinterpret_cast<float*>(ring);
++#pragma unroll
++    for (int p = 0; p < C::ROWS / C::ER; ++p) {
++        if (p * C::ER >= cnt) break;
++        scatter<MATS>(ep, p, acc);
++        for (int r = warp; r < C::ER && p * C::ER + r < cnt; r += 8) {
++            const int pair = members[p * C::ER + r], c = col * BN + 4 * lane, e = expert * N + c;
++            float v[4];
++            rotated_row(ep + r * C::LDE, lane, v);
++            if constexpr (MATS == 2) {
++                float u[4];
++                rotated_row(ep + (C::ER + r) * C::LDE, lane, u);
++#pragma unroll
++                for (int j = 0; j < 4; ++j) {
++                    const float g = v[j] * HAD_SCALE * __half2float(a.sv0[e + j]);
++                    const float up = u[j] * HAD_SCALE * __half2float(a.sv1[e + j]);
++                    const float gs =
++                        __fmul_rn(__fmul_rn(a.gate_cap, tanhf(g / a.gate_cap)), 1.f / __fadd_rn(1.f, expf(-g)));
++                    const float act = __fmul_rn(__fmul_rn(gs, a.up_cap), tanhf(up / a.up_cap));
++                    v[j] = __fmul_rn(act, __half2float(a.suh_d[e + j]));
++                }
++                fwht128(v, lane);
++                ink2_gm::store_mx(a.xd + size_t(pair) * N + col * BN,
++                                  a.xd + size_t(a.pairs) * N + size_t(pair) * (N / 32) + col * 4, v, lane);
++            } else {
++                const float weight = a.wts[pair];
++#pragma unroll
++                for (int j = 0; j < 4; ++j) v[j] = v[j] * HAD_SCALE * __half2float(a.sv0[e + j]) * weight;
++                atomicAdd(reinterpret_cast<float4*>(a.out + size_t(pair / a.slots) * N + c),
++                          make_float4(v[0], v[1], v[2], v[3]));
++            }
++        }
++        __syncthreads();
++    }
++}
++
++__device__ __forceinline__ void dense(const DenseProject& a, uint8_t* ring) {
++    using C = Config<1>;
++    const int row0 = blockIdx.x * BM, col = blockIdx.y, cnt = min(BM, a.m - row0);
++    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
++    float acc[1][BM / 8][4] = {};
++    gemm<1>(ring, a.xh, nullptr, a.weights, nullptr, cnt, a.m, a.k, a.n, col, 0, 1, acc);
++    float* ep = reinterpret_cast<float*>(ring);
++#pragma unroll
++    for (int p = 0; p < BM / C::ER; ++p) {
++        if (p * C::ER >= cnt) break;
++        scatter<1>(ep, p, acc);
++        for (int r = warp; r < C::ER && p * C::ER + r < cnt; r += 8) {
++            const int c = col * BN + 4 * lane;
++            const size_t at = size_t(row0 + p * C::ER + r) * a.n + c;
++            float v[4];
++            rotated_row(ep + r * C::LDE, lane, v);
++#pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                const float value = v[j] * HAD_SCALE, scale = __half2float(a.svh[c + j]);
++                const float y = a.bias ? __fmaf_rn(value, scale, __half2float(a.bias[c + j])) : value * scale;
++                a.out[at + j] = __float2bfloat16_rn(y);
++            }
++        }
++        __syncthreads();
++    }
++}
++#endif
++
++}  // namespace ink2_mx
++
++extern "C" __global__ void tf_ink2_exl3_dequant_mxfp8_experts(ink2_mx::ExpertWeights a) {
++#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
++    ink2_mx::dequant_experts(a);
++#endif
++}
++
++extern "C" __global__ void tf_ink2_exl3_dequant_mxfp8_dense(ink2_mx::DenseWeights a) {
++#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
++    ink2_mx::dequant_dense(a);
++#endif
++}
++
++extern "C" __global__ void tf_ink2_exl3_rot_mxfp8_dense(ink2_mx::DenseRotate a) {
++#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
++    ink2_mx::rotate_dense(a);
++#endif
++}
++
++extern "C" __global__ void __launch_bounds__(ink2_mx::THREADS, 2)
++tf_ink2_exl3_mxfp8_gateup(ink2_gm::ProjectArgs a, const uint8_t* weights) {
++#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
++    extern __shared__ __align__(16) uint8_t ring[];
++    __shared__ int members[ink2_mx::Config<2>::ROWS];
++    ink2_mx::grouped<2>(a, weights, ring, members);
++#endif
++}
++
++extern "C" __global__ void __launch_bounds__(ink2_mx::THREADS, 2)
++tf_ink2_exl3_mxfp8_down(ink2_gm::ProjectArgs a, const uint8_t* weights) {
++#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
++    extern __shared__ __align__(16) uint8_t ring[];
++    __shared__ int members[ink2_mx::BM];
++    ink2_mx::grouped<1>(a, weights, ring, members);
++#endif
++}
++
++extern "C" __global__ void __launch_bounds__(ink2_mx::THREADS, 2)
++tf_ink2_exl3_mxfp8_dense(ink2_mx::DenseProject a) {
++#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
++    extern __shared__ __align__(16) uint8_t ring[];
++    ink2_mx::dense(a, ring);
++#endif
++}
+diff --git a/zig/kernels/cuda/inkling2/loop_gate_tiles.cuh b/zig/kernels/cuda/inkling2/loop_gate_tiles.cuh
+index fa94a914e8..adc8a3372d 100644
+--- a/zig/kernels/cuda/inkling2/loop_gate_tiles.cuh
++++ b/zig/kernels/cuda/inkling2/loop_gate_tiles.cuh
+@@ -25,29 +25,46 @@ __device__ void gateDownTiles(const uint16_t* prepared, const uint16_t* down, ui
+ 
+ __device__ void gateUpTiles(const float* h, const float* m, const uint16_t* zeta,
+                             const uint16_t* forget, const uint16_t* gain, float* out, int rows) {
+-    using namespace ink2gemm;
+-    __shared__ __align__(16) Plane a, f, g;
+-    load(a, zeta, blockIdx.x * kTile, rows, kRank, 0);
+-    load(f, forget, blockIdx.y * kTile, GateCols, kRank, 0);
+-    load(g, gain, blockIdx.y * kTile, GateCols, kRank, 0);
+-    tf_common::cp_commit();
+-    tf_common::cp_wait<0>();
+-    __syncthreads();
+-    Acc sf = {}, sg = {};
+-    multiply(a, f, sf, &g, &sg);
++    constexpr int Tile = 64, Rows = 8, Threads = 128;
++    __shared__ float z[2][Rows][kRank];
++    const int tid = threadIdx.x, group = tid / Tile, col = blockIdx.y * Tile + tid % Tile;
++    const auto* f = reinterpret_cast<const uint4*>(forget + size_t(col) * kRank);
++    const auto* g = reinterpret_cast<const uint4*>(gain + size_t(col) * kRank);
++    for (int base = blockIdx.x * Tile; base < min(rows, int(blockIdx.x + 1) * Tile); base += 2 * Rows) {
++        for (int i = tid; i < 2 * Rows * kRank; i += Threads) {
++            const int r = base + i / kRank;
++            z[i / (Rows * kRank)][(i / kRank) % Rows][i % kRank] =
++                r < rows ? bf(zeta[size_t(r) * kRank + i % kRank]) : 0.f;
++        }
++        __syncthreads();
++        float sf[Rows] = {}, sg[Rows] = {};
+ #pragma unroll
+-    for (int mi = 0; mi < 2; ++mi)
++        for (int q = 0; q < kRank / 8; ++q) {
++            const uint4 fq = __ldg(f + q), gq = __ldg(g + q);
++            const uint32_t fb[4]{fq.x, fq.y, fq.z, fq.w}, gb[4]{gq.x, gq.y, gq.z, gq.w};
+ #pragma unroll
+-        for (int ni = 0; ni < 4; ++ni)
++            for (int t = 0; t < 8; ++t) {
++                const float fv = bf(uint16_t(fb[t / 2] >> (16 * (t % 2))));
++                const float gv = bf(uint16_t(gb[t / 2] >> (16 * (t % 2))));
+ #pragma unroll
+-            for (int e = 0; e < 4; ++e) {
+-                const int r = row(mi, e);
+-                if (r >= rows) continue;
+-                const size_t i = size_t(r) * GateCols + col(ni, e);
+-                const float old = __fmul_rn(__fsub_rn(1.0f, tanhf(sf[mi][ni][e])), h[i]);
+-                const float added = __fmul_rn(tanhf(sg[mi][ni][e]), m[i]);
+-                out[i] = __fadd_rn(old, added);
++                for (int r = 0; r < Rows; ++r) {
++                    const float v = z[group][r][8 * q + t];
++                    sf[r] = __fmaf_rn(fv, v, sf[r]);
++                    sg[r] = __fmaf_rn(gv, v, sg[r]);
++                }
+             }
++        }
++#pragma unroll
++        for (int r = 0; r < Rows; ++r) {
++            const int row = base + group * Rows + r;
++            if (row >= rows) continue;
++            const size_t i = size_t(row) * GateCols + col;
++            const float old = __fmul_rn(__fsub_rn(1.f, tanhf(sf[r])), h[i]);
++            const float added = __fmul_rn(tanhf(sg[r]), m[i]);
++            out[i] = __fadd_rn(old, added);
++        }
++        __syncthreads();
++    }
+ }
+ 
+ // A prompt row shares the same two normalized banks among its four controller messages.
+diff --git a/zig/kernels/cuda/inkling2/loop_math.cu b/zig/kernels/cuda/inkling2/loop_math.cu
+index 0959a2153b..69c246378b 100644
+--- a/zig/kernels/cuda/inkling2/loop_math.cu
++++ b/zig/kernels/cuda/inkling2/loop_math.cu
+@@ -324,15 +324,9 @@ __device__ void gateDownPrepared(const uint16_t* __restrict__ prepared, const ui
+     }
+ }
+ 
+-// A gate's up half: a thread an output column, forget/gain FP32 through tanh (A7(a)), the same ascending rank chains.
+-__device__ void gateUp(const float* h, const float* __restrict__ m, const uint16_t* __restrict__ zeta,
+-                       const uint16_t* __restrict__ forget, const uint16_t* __restrict__ gain, float* out, int c) {
+-    __shared__ float z[kRank];
+-    const size_t row = blockIdx.x;
+-    if (threadIdx.x < kRank) z[threadIdx.x] = bf(zeta[row * kRank + threadIdx.x]);
+-    __syncthreads();
+-    const int i = static_cast<int>(blockIdx.y) * blockDim.x + threadIdx.x;
+-    if (i >= c) return;
++// A gate's up half: forget/gain FP32 through tanh (A7(a)), the same ascending rank chains.
++__device__ __forceinline__ float gateUpValue(const float* h, const float* m, const float* z,
++                                            const uint16_t* forget, const uint16_t* gain, int i) {
+     const uint4* f = reinterpret_cast<const uint4*>(forget + static_cast<size_t>(i) * kRank);
+     const uint4* g = reinterpret_cast<const uint4*>(gain + static_cast<size_t>(i) * kRank);
+     float sf = 0.0f, sg = 0.0f;
+@@ -352,9 +346,19 @@ __device__ void gateUp(const float* h, const float* __restrict__ m, const uint16
+     const float fg = tanhf(sf), gg = tanhf(sg);
+     // The reference's four FP32 rounding steps, kept explicit so contraction cannot erase any of them.
+     const float keep = __fsub_rn(1.0f, fg);
+-    const float old = __fmul_rn(keep, h[row * c + i]);
+-    const float added = __fmul_rn(gg, m[row * c + i]);
+-    out[row * c + i] = __fadd_rn(old, added);
++    const float old = __fmul_rn(keep, h[i]);
++    const float added = __fmul_rn(gg, m[i]);
++    return __fadd_rn(old, added);
++}
++
++__device__ void gateUp(const float* h, const float* __restrict__ m, const uint16_t* __restrict__ zeta,
++                       const uint16_t* __restrict__ forget, const uint16_t* __restrict__ gain, float* out, int c) {
++    __shared__ float z[kRank];
++    const size_t row = blockIdx.x;
++    if (threadIdx.x < kRank) z[threadIdx.x] = bf(zeta[row * kRank + threadIdx.x]);
++    __syncthreads();
++    const int i = static_cast<int>(blockIdx.y) * blockDim.x + threadIdx.x;
++    if (i < c) out[row * c + i] = gateUpValue(h + row * c, m + row * c, z, forget, gain, i);
+ }
+ 
+ }  // namespace ink2l
+@@ -399,6 +403,34 @@ extern "C" __global__ void __launch_bounds__(64)
+     ink2l::gateUp(h, m, zeta, forget, gain, out, c);
+ }
+ 
++extern "C" __global__ void __launch_bounds__(512)
++    tf_ink2_loop_gate_up_norm(const float* h, const float* m, const uint16_t* zeta,
++                              const uint16_t* forget, const uint16_t* gain, const uint16_t* norm,
++                              uint16_t* out, float eps) {
++    using namespace ink2l;
++    constexpr int C = 2304, Threads = 512;
++    const size_t row = blockIdx.x;
++    __shared__ float z[kRank], sh[32];
++    if (threadIdx.x < kRank) z[threadIdx.x] = bf(zeta[row * kRank + threadIdx.x]);
++    __syncthreads();
++    float sum[1] = {0.f};
++    float values[(C + Threads - 1) / Threads];
++#pragma unroll
++    for (int j = 0; j < (C + Threads - 1) / Threads; ++j) {
++        const int col = threadIdx.x + j * Threads;
++        const float v = col < C ? gateUpValue(h + row * C, m + row * C, z, forget, gain, col) : 0.f;
++        values[j] = v;
++        sum[0] = __fadd_rn(sum[0], __fmul_rn(v, v));
++    }
++    blockSums<1>(sum, sh);
++    const float scale = rsqrtf(__fadd_rn(__fdiv_rn(sum[0], C), eps));
++#pragma unroll
++    for (int j = 0; j < (C + Threads - 1) / Threads; ++j) {
++        const int col = threadIdx.x + j * Threads;
++        if (col < C) out[row * C + col] = tobf(bf(norm[col]) * (values[j] * scale));
++    }
++}
++
+ #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 1200
+ #include "loop_gate_tiles.cuh"
+ 
+diff --git a/zig/kernels/cuda/inkling2/prompt_attention.cu b/zig/kernels/cuda/inkling2/prompt_attention.cu
+index 43a87d79ee..1cc78d2775 100644
+--- a/zig/kernels/cuda/inkling2/prompt_attention.cu
++++ b/zig/kernels/cuda/inkling2/prompt_attention.cu
+@@ -16,7 +16,6 @@ constexpr int kWarps = 8;
+ constexpr int kPairs = kWarps * 16;
+ constexpr int kThreads = kWarps * 32;
+ constexpr int kStages = 3;
+-constexpr int kThreads8 = 128;
+ constexpr int kRawPlane = kKeys * (kDim + sizeof(float));
+ constexpr int kTile = kKeys * kDim;  // halves in a K or V tile: [key][128], 16-byte pieces swizzled by key
+ constexpr int kStage = 2 * kTile;    // a stage: its K tile, then its V tile
+@@ -93,7 +92,7 @@ struct Fp8Tiles {
+                          size_t slot0, int kt, int lo, int hi) const {
+         uint8_t* kd = raw(it);
+         uint8_t* vd = kd + kRawPlane;
+-        for (int e = threadIdx.x; e < kTile / 16; e += kThreads8) {
++        for (int e = threadIdx.x; e < kTile / 16; e += kThreads) {
+             const int key = e / (kDim / 16);
+             const bool valid = kt + key >= lo && kt + key <= hi;
+             const size_t at = valid ? head_base + (slot0 + key) * kDim + (e * 16) % kDim : head_base;
+@@ -118,7 +117,7 @@ struct Fp8Tiles {
+     __device__ void expand(int it) const {
+         const uint8_t* src = raw(it) + (Value ? kRawPlane : 0);
+ #pragma unroll 1
+-        for (int e = threadIdx.x; e < kTile / 8; e += kThreads8) {
++        for (int e = threadIdx.x; e < kTile / 8; e += kThreads) {
+             const int key = e / (kDim / 8);
+             const float scale = reinterpret_cast<const float*>(src + kTile)[key];
+             *reinterpret_cast<uint4*>(expanded + piece(key, e % (kDim / 8))) =
+@@ -137,7 +136,7 @@ __device__ __forceinline__ void promptTile(const uint16_t* __restrict__ q, const
+     const Seg s = segs[0];
+     const int group = heads / kv_heads;
+     const int total = s.n * group;
+-    constexpr int pairs = Pipeline ? kThreads8 / 2 : kPairs;
++    constexpr int pairs = kPairs;
+     const int m0 = static_cast<int>(blockIdx.x) * pairs;
+     if (m0 >= total) return;
+     const int tile_hi = s.p0 + min(m0 + pairs - 1, total - 1) / group;
+@@ -344,7 +343,7 @@ __device__ __forceinline__ void slideTile(const uint16_t* __restrict__ q, const
+     const Seg s = segs[0];
+     const int group = heads / kv_heads;
+     const int total = s.n * group;
+-    constexpr int pairs = Pipeline ? kThreads8 / 2 : kPairs;
++    constexpr int pairs = kPairs;
+     const int m0 = static_cast<int>(blockIdx.x) * pairs;
+     if (m0 >= total) return;
+     const int tile_hi = s.p0 + min(m0 + pairs - 1, total - 1) / group;
+@@ -507,7 +506,7 @@ __device__ __forceinline__ void slideTile(const uint16_t* __restrict__ q, const
+                     const float mn = fmaxf(MM[i], m[i]);
+                     const float a = exp2f(MM[i] - mn), b = exp2f(m[i] - mn);
+                     // tf_ink2_merge's (one chunk a slot) roundings: ll = fma(a, ll, l b), o = fma(a, o, po b)
+-                    LL[i] = __fmaf_rn(a, Pipeline ? l[i] : LL[i], __fmul_rn(l[i], b));
++                    LL[i] = __fmaf_rn(a, LL[i], __fmul_rn(l[i], b));
+                     for (int n = 0; n < 16; ++n) {
+                         O[n][2 * i] = __fmaf_rn(a, O[n][2 * i], __fmul_rn(acc[n][2 * i], b));
+                         O[n][2 * i + 1] = __fmaf_rn(a, O[n][2 * i + 1], __fmul_rn(acc[n][2 * i + 1], b));
+diff --git a/zig/src/cuda/exl3.zig b/zig/src/cuda/exl3.zig
+index b51009eeea..9d2b8bb615 100644
+--- a/zig/src/cuda/exl3.zig
++++ b/zig/src/cuda/exl3.zig
+@@ -1,6 +1,7 @@
+ //! The EXL3 decode-row linear (exl3/linear.cu's device code): the plan, a layer's tensors, and the two kernels.
+ const std = @import("std");
+ const candidate = @import("exl3_candidate.zig");
++const groups = @import("exl3_groups.zig");
+ const platform = @import("sys");
+ const driver = @import("driver.zig");
+ const abi = @import("abi.zig");
+@@ -172,6 +173,7 @@ pub const Linear = struct {
+     mpg: [mpg_variants.len]Function = undefined,
+     group: [2]Function = undefined, // tf_exl3_group_8_2_{4,8}: projection groups of 4-bit mul1 layers
+     rot_group: Function = undefined,
++    segments: ?groups.Segments = null,
+     wc: [wc_variants.len]Function = undefined,
+     /// 17-128 rows of 4- and 6-bit mul1 layers on linear_wc (false: the mid-M kernels; the same bits either way).
+     use_wc: bool = true,
+@@ -199,6 +201,7 @@ pub const Linear = struct {
+         }
+         l.group = .{ try l.mod.function("tf_exl3_group_8_2_4"), try l.mod.function("tf_exl3_group_8_2_8") };
+         l.rot_group = try l.mod.function("tf_exl3_rot_group");
++        if ((d.currentCapability() catch 0) >= 120) l.segments = try groups.Segments.resolve(l.mod);
+         l.pdl = dependentLaunches(d); // sm_90 and newer; the kernels' waits compile to nothing below
+         if (platform.c.getenv("TF_EXL3_PDL")) |v| l.pdl = !std.mem.eql(u8, std.mem.span(v), "0");
+         return l;
+@@ -293,52 +296,11 @@ pub const Linear = struct {
+     }
+ 
+     /// y_i = x through each of `ws` in one rotation and one launch (a member's own bits); scratch back to back, zeroed.
+-    pub fn matmulGroup(l: *const Linear, s: Stream, ws: []const Weight, x: u64, x_dtype: DType, m: usize, ys: []const u64, y_dtype: DType, xh: u64, z: u64, counters: u64) !void {
+-        if (!groupable(ws, m) or ys.len != ws.len) return error.Exl3Group;
+-        const k = ws[0].k;
+-        var rot: RotGroupC = .{ .x = x, .suh = @splat(0), .xh = @splat(0), .x_dtype = @backingInt(x_dtype), .m = @intCast(m), .k = @intCast(k) };
+-        var g: GroupArgsC = .{ .l = undefined, .ends = @splat(0) };
+-        var zat = z;
+-        var cat = counters;
+-        var end: i32 = 0;
+-        for (ws, ys, 0..) |w, y, i| {
+-            const p = planOf(w);
+-            if (p.sk > 1 and z == 0) return error.Exl3Scratch;
+-            rot.suh[i] = w.suh;
+-            rot.xh[i] = xh + i * m * k * 2;
+-            g.l[i] = .{ .xh = rot.xh[i], .t = w.trellis, .stride_k = @intCast(w.stride_k), .stride_nb = @intCast(w.stride_nb), .svh = w.svh, .bias = w.bias, .y = y, .z = if (p.sk > 1) zat else 0, .counters = cat, .y_dtype = @backingInt(y_dtype), .n = @intCast(w.n), .sk = @intCast(p.sk), .m = @intCast(m), .k = @intCast(k) };
+-            zat += zBytes(w, m);
+-            cat += counterBytes(w);
+-            end += @intCast(w.n / 128 * p.sk);
+-            g.ends[i] = end;
+-        }
+-        for (ws.len..3) |i| g.ends[i] = end;
+-        var ra: launch_.Args = .{};
+-        ra.add(rot);
+-        try launch_.launch(l.rot_group, .{ .grid = .{ .x = @intCast((k / 128 + 3) / 4), .y = @intCast(m), .z = @intCast(ws.len) }, .block = .{ .x = 128, .y = 1, .z = 1 }, .pdl = l.pdl }, s, &ra);
+-        var ga: launch_.Args = .{};
+-        ga.add(g);
+-        const wk = planOf(ws[0]).wk;
+-        try launch_.launch(l.group[if (wk == 4) 0 else 1], .{ .grid = .{ .x = @intCast(end), .y = 1, .z = 1 }, .block = .{ .x = wk * 32, .y = 1, .z = 1 }, .shared = sharedBytes(ws[0], m), .pdl = l.pdl }, s, &ga);
+-    }
++    pub const matmulGroup = groups.matmulGroup;
+ };
+ 
+-/// Members one group launch takes: 2 or 3 4-bit mul1 layers of one K and one warp count, at 1 to 16 rows.
+-pub fn groupable(ws: []const Weight, m: usize) bool {
+-    if (ws.len < 2 or ws.len > 3 or m < 1 or m > 16) return false;
+-    const wk = planOf(ws[0]).wk;
+-    if (wk != 4 and wk != 8) return false;
+-    for (ws) |w| {
+-        if (w.halves != 8 or w.codebook != .mul1 or w.k != ws[0].k or planOf(w).wk != wk) return false;
+-        if (w.k % 128 != 0 or w.n % 128 != 0 or (w.k / 16) % (planOf(w).sk * wk) != 0) return false;
+-    }
+-    return true;
+-}
+-
+-/// linear.cu's LinearArgs, GroupArgs and RotGroupArgs as the kernels read them.
+-const LinearArgsC = extern struct { xh: u64, t: u64, stride_k: i64, stride_nb: i64, svh: u64, bias: u64, y: u64, z: u64, counters: u64, y_dtype: i32, n: i32, sk: i32, m: i32, k: i32 };
+-const GroupArgsC = extern struct { l: [3]LinearArgsC, ends: [3]i32 };
+-const RotGroupC = extern struct { x: u64, suh: [3]u64, xh: [3]u64, x_dtype: i32, m: i32, k: i32 };
++pub const groupable = groups.groupable;
++const GroupScratch = groups.GroupScratch;
+ 
+ /// The loaded kernels plus the scratch one stream's dense calls share; prompt rows run in 128-row blocks (forward.py).
+ pub const Dense = struct {
+@@ -402,13 +364,33 @@ pub const Dense = struct {
+         if (groupable(ws, 16)) _ = try de.groupScratch(s, ws, 16);
+     }
+ 
++    pub fn reserveSegments(de: *Dense, s: Stream, ws: [4]Weight) !void {
++        if (de.lin.segments != null and groups.segmentable(ws)) _ = try de.allocateGroup(s, segmentBytes(ws));
++    }
++
++    pub fn segmentBytes(ws: [4]Weight) ScratchBytes {
++        if (!groups.segmentable(ws)) return .{};
++        return groupBytesAt(&ws, groups.segment_rows, groups.segment_rows);
++    }
++
++    pub fn decodeSegments(de: *Dense, s: Stream, ws: [4]Weight, xs: [4]u64, ys: [4]u64, rows: usize) !bool {
++        const seg = de.lin.segments orelse return false;
++        if (de.implementation != .reference or rows == 0 or rows > groups.segment_rows or !groups.segmentable(ws)) return false;
++        const sc = try de.allocateGroup(s, groupBytesAt(&ws, rows, rows));
++        try seg.run(s, ws, xs, ys, rows, sc, de.lin.pdl);
++        return true;
++    }
++
+     pub fn reservePromptPair(de: *Dense, s: Stream, ws: [2]Weight) !void {
+         _ = try de.groupScratch(s, &ws, 128);
+     }
+ 
+     /// A group's scratch at `rows`: its members' split partials, counters and rotated inputs side by side.
+-    pub fn groupScratch(de: *Dense, s: Stream, ws: []const Weight, rows: usize) !struct { z: u64, counters: u64, xh: u64 } {
+-        const bytes = groupBytes(ws, rows);
++    pub fn groupScratch(de: *Dense, s: Stream, ws: []const Weight, rows: usize) !GroupScratch {
++        return de.allocateGroup(s, groupBytes(ws, rows));
++    }
++
++    fn allocateGroup(de: *Dense, s: Stream, bytes: ScratchBytes) !GroupScratch {
+         return .{
+             .z = if (bytes.z > 0) try de.scratch(&de.z, bytes.z) else 0,
+             .counters = try de.grownCounters(s, bytes.counters),
+@@ -417,9 +399,13 @@ pub const Dense = struct {
+     }
+ 
+     pub fn groupBytes(ws: []const Weight, rows: usize) ScratchBytes {
++        return groupBytesAt(ws, rows, 128);
++    }
++
++    fn groupBytesAt(ws: []const Weight, rows: usize, split_rows: usize) ScratchBytes {
+         var bytes: ScratchBytes = .{ .xh = ws.len * rows * ws[0].k * 2 };
+         for (ws) |w| {
+-            bytes.z += Linear.zBytes(w, 128);
++            bytes.z += Linear.zBytes(w, split_rows);
+             bytes.counters += Linear.counterBytes(w);
+         }
+         return bytes;
+diff --git a/zig/src/cuda/exl3_experts.zig b/zig/src/cuda/exl3_experts.zig
+index 771c8c211c..cb403ef101 100644
+--- a/zig/src/cuda/exl3_experts.zig
++++ b/zig/src/cuda/exl3_experts.zig
+@@ -60,6 +60,7 @@ pub const Items = struct {
+     plan: grouped.Plan,
+     tile: usize = 16, // 8, 32 and 64 select mul1-specific kernels
+     resident: ?Resident = null, // one ordered item per expert
++    vector: bool = false,
+ };
+ 
+ fn projectionGrid(resident: bool, items: usize, columns: usize, slices: usize) launch_.Dim3 {
+@@ -162,6 +163,7 @@ pub const Experts = struct {
+     gateup: Function,
+     down_combine: Function,
+     wide: Function = undefined, // tf_exl3_grouped_wide_2: 32-member items by 64 columns, mul1
++    x3ld: ?VectorLoads = null,
+     short: ?Function = null, // tf_exl3_grouped_short_2: 8-member items by 128 columns, mul1
+     prefill_128: ?Function = null, // 128-member items, shared gate/up and down
+     prefill: ?Function = null, // tf_exl3_grouped_prefill_2: 64-member gate/up items by 64 columns, mul1
+@@ -171,6 +173,20 @@ pub const Experts = struct {
+     plan_finish: Function = undefined,
+     plan_finish_after: Function = undefined, // the same, the clamp on silu's output (experts.Layer.after: Ling)
+ 
++    pub const VectorLoads = struct {
++        rot: Function,
++        gateup: Function,
++        projection: [3]Function,
++
++        pub fn resolve(experts: Module, batch: Module) !VectorLoads {
++            return .{
++                .rot = try experts.function("tf_exl3_x3ld_rot_in"),
++                .gateup = try experts.function("tf_exl3_x3ld_gateup"),
++                .projection = .{ try batch.function("tf_exl3_x3ld_8"), try experts.function("tf_exl3_x3ld_16"), try experts.function("tf_exl3_x3ld_32") },
++            };
++        }
++    };
++
+     pub fn load(d: *const Driver) !Experts {
+         if (!kernels.available) return error.BuiltWithoutKernels;
+         var e: Experts = .{
+@@ -248,7 +264,10 @@ pub const Experts = struct {
+         const ucount = if (items) it.?.plan.counts else sc.count;
+         const members = if (items) it.?.plan.members else sc.members;
+         const maxm_a: i32 = if (items) i32d(tile) else i32d(rows);
+-        const proj = if (resident) |r| r.down.function else switch (tile) {
++        const use_vector = items and it.?.vector and resident == null and rows <= 128 and l.act_mode == 3 and
++            l.codebook == .mul1 and (tile == 8 or tile == 16 or tile == 32);
++        const vector = if (use_vector) e.x3ld else null;
++        const proj = if (vector) |v| v.projection[if (tile == 8) 0 else if (tile == 16) 1 else 2] else if (resident) |r| r.down.function else switch (tile) {
+             8 => e.short orelse return error.TileNotBuilt,
+             16 => e.grouped[@backingInt(l.codebook)],
+             32, 64 => e.wide,
+@@ -290,7 +309,11 @@ pub const Experts = struct {
+         r.add(i32d(d));
+         r.add(i32d(slots));
+         r.add(i32d(l.experts));
+-        try launch_.launch(e.rot_in, .{ .grid = .{ .x = @intCast(p), .y = @intCast(d / 128), .z = 2 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &r);
++        try launch_.launch(if (vector) |v| v.rot else e.rot_in, .{
++            .grid = .{ .x = @intCast(p), .y = @intCast(d / 128), .z = 2 },
++            .block = .{ .x = 32 },
++            .pdl = vector != null,
++        }, s, &r);
+ 
+         var g: launch_.Args = .{};
+         g.add(sc.xg);
+@@ -318,6 +341,7 @@ pub const Experts = struct {
+             .grid = projectionGrid(resident != null, nx, w / if (resident) |r_cfg| r_cfg.gateup.columns else cols, 2 * g_sk * mtu),
+             .block = .{ .x = threads, .y = 1, .z = 1 },
+             .shared = if (resident) |r_cfg| r_cfg.gateup.shared else 0,
++            .pdl = vector != null,
+         }, s, &g);
+ 
+         var ep: launch_.Args = .{};
+@@ -334,7 +358,11 @@ pub const Experts = struct {
+         ep.add(l.limit);
+         ep.add(l.act_mode);
+         if (l.act_mode == 3) for (l.caps) |c| ep.add(c); // tf_exl3_gateup_capped's CappedArgs
+-        try launch_.launch(if (l.act_mode == 3) e.capped else e.gateup, .{ .grid = .{ .x = @intCast(p), .y = @intCast(w / 128), .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &ep);
++        try launch_.launch(if (vector) |v| v.gateup else if (l.act_mode == 3) e.capped else e.gateup, .{
++            .grid = .{ .x = @intCast(p), .y = @intCast(w / 128) },
++            .block = .{ .x = 32 },
++            .pdl = vector != null,
++        }, s, &ep);
+ 
+         var dn: launch_.Args = .{};
+         dn.add(sc.xd);
+@@ -362,6 +390,7 @@ pub const Experts = struct {
+             .grid = projectionGrid(resident != null, nx, d / if (resident) |r_cfg| r_cfg.down.columns else cols, d_sk * down_tiles),
+             .block = .{ .x = threads, .y = 1, .z = 1 },
+             .shared = if (resident) |r_cfg| r_cfg.down.shared else 0,
++            .pdl = vector != null,
+         }, s, &dn);
+ 
+         var cb: launch_.Args = .{};
+diff --git a/zig/src/cuda/exl3_groups.zig b/zig/src/cuda/exl3_groups.zig
+new file mode 100644
+index 0000000000..4b2b3ce408
+--- /dev/null
++++ b/zig/src/cuda/exl3_groups.zig
+@@ -0,0 +1,137 @@
++//! CUDA EXL3 projection tables and their shared rotation and split-K launches.
++const exl3 = @import("exl3.zig");
++const launch_ = @import("launch.zig");
++const Module = @import("module.zig").Module;
++const Function = @import("module.zig").Function;
++const Stream = @import("stream.zig").Stream;
++const Linear = exl3.Linear;
++const Weight = exl3.Weight;
++const DType = exl3.DType;
++const planOf = exl3.planOf;
++
++pub fn matmulGroup(l: *const Linear, s: Stream, ws: []const Weight, x: u64, x_dtype: DType, m: usize, ys: []const u64, y_dtype: DType, xh: u64, z: u64, counters: u64) !void {
++    if (!groupable(ws, m) or ys.len != ws.len) return error.Exl3Group;
++    const k = ws[0].k;
++    var rot: RotGroupC = .{ .x = x, .suh = @splat(0), .xh = @splat(0), .x_dtype = @backingInt(x_dtype), .m = @intCast(m), .k = @intCast(k) };
++    var g: GroupArgsC = .{ .l = undefined, .ends = @splat(0) };
++    var zat = z;
++    var cat = counters;
++    var end: i32 = 0;
++    for (ws, ys, 0..) |w, y, i| {
++        const p = planOf(w);
++        if (p.sk > 1 and z == 0) return error.Exl3Scratch;
++        rot.suh[i] = w.suh;
++        rot.xh[i] = xh + i * m * k * 2;
++        g.l[i] = .{ .xh = rot.xh[i], .t = w.trellis, .stride_k = @intCast(w.stride_k), .stride_nb = @intCast(w.stride_nb), .svh = w.svh, .bias = w.bias, .y = y, .z = if (p.sk > 1) zat else 0, .counters = cat, .y_dtype = @backingInt(y_dtype), .n = @intCast(w.n), .sk = @intCast(p.sk), .m = @intCast(m), .k = @intCast(k) };
++        zat += Linear.zBytes(w, m);
++        cat += Linear.counterBytes(w);
++        end += @intCast(w.n / 128 * p.sk);
++        g.ends[i] = end;
++    }
++    for (ws.len..3) |i| g.ends[i] = end;
++    var ra: launch_.Args = .{};
++    ra.add(rot);
++    try launch_.launch(l.rot_group, .{ .grid = .{ .x = @intCast((k / 128 + 3) / 4), .y = @intCast(m), .z = @intCast(ws.len) }, .block = .{ .x = 128, .y = 1, .z = 1 }, .pdl = l.pdl }, s, &ra);
++    var ga: launch_.Args = .{};
++    ga.add(g);
++    const wk = planOf(ws[0]).wk;
++    try launch_.launch(l.group[if (wk == 4) 0 else 1], .{ .grid = .{ .x = @intCast(end), .y = 1, .z = 1 }, .block = .{ .x = wk * 32, .y = 1, .z = 1 }, .shared = Linear.sharedBytes(ws[0], m), .pdl = l.pdl }, s, &ga);
++}
++
++/// Members one group launch takes: 2 or 3 4-bit mul1 layers of one K and one warp count, at 1 to 16 rows.
++pub fn groupable(ws: []const Weight, m: usize) bool {
++    if (ws.len < 2 or ws.len > 3 or m < 1 or m > 16) return false;
++    const wk = planOf(ws[0]).wk;
++    if (wk != 4 and wk != 8) return false;
++    for (ws) |w| {
++        if (w.halves != 8 or w.codebook != .mul1 or w.k != ws[0].k or planOf(w).wk != wk) return false;
++        if (w.k % 128 != 0 or w.n % 128 != 0 or (w.k / 16) % (planOf(w).sk * wk) != 0) return false;
++    }
++    return true;
++}
++
++/// linear.cu's LinearArgs, GroupArgs and RotGroupArgs as the kernels read them.
++const LinearArgsC = extern struct { xh: u64, t: u64, stride_k: i64, stride_nb: i64, svh: u64, bias: u64, y: u64, z: u64, counters: u64, y_dtype: i32, n: i32, sk: i32, m: i32, k: i32 };
++const GroupArgsC = extern struct { l: [3]LinearArgsC, ends: [3]i32 };
++const RotGroupC = extern struct { x: u64, suh: [3]u64, xh: [3]u64, x_dtype: i32, m: i32, k: i32 };
++
++pub const segment_rows = 64;
++pub const Segments = struct {
++    rot: Function,
++    linear: [2]Function,
++
++    const Rot = extern struct { x: u64, suh: u64, xh: u64, x_dtype: i32, m: i32, k: i32 };
++    const RotTable = extern struct { rot: [4]Rot };
++    const LinearTable = extern struct { lin: [4]LinearArgsC, halves: [4]i32 };
++
++    pub fn resolve(mod: Module) !Segments {
++        return .{
++            .rot = try mod.function("tf_exl3_seg_rot_in"),
++            .linear = .{ try mod.function("tf_exl3_seg_linear_4"), try mod.function("tf_exl3_seg_linear_8") },
++        };
++    }
++
++    pub fn run(seg: Segments, s: Stream, ws: [4]Weight, xs: [4]u64, ys: [4]u64, rows: usize, sc: GroupScratch, pdl: bool) !void {
++        var rot: RotTable = undefined;
++        var linears: LinearTable = undefined;
++        var xh = sc.xh;
++        var z = sc.z;
++        var counters = sc.counters;
++        var blocks: usize = 0;
++        for (ws, xs, ys, 0..) |w, x, y, i| {
++            const p = planOf(w);
++            rot.rot[i] = .{ .x = x, .suh = w.suh, .xh = xh, .x_dtype = @backingInt(DType.bf16), .m = @intCast(rows), .k = @intCast(w.k) };
++            linears.lin[i] = .{
++                .xh = xh,
++                .t = w.trellis,
++                .stride_k = @intCast(w.stride_k),
++                .stride_nb = @intCast(w.stride_nb),
++                .svh = w.svh,
++                .bias = w.bias,
++                .y = y,
++                .z = if (p.sk > 1) z else 0,
++                .counters = counters,
++                .y_dtype = @backingInt(DType.bf16),
++                .n = @intCast(w.n),
++                .sk = @intCast(p.sk),
++                .m = @intCast(rows),
++                .k = @intCast(w.k),
++            };
++            linears.halves[i] = @intCast(w.halves);
++            xh += rows * w.k * 2;
++            z += Linear.zBytes(w, rows);
++            counters += Linear.counterBytes(w);
++            blocks = @max(blocks, w.n / 128 * p.sk);
++        }
++        var ra: launch_.Args = .{};
++        ra.add(rot);
++        try launch_.launch(seg.rot, .{
++            .grid = .{ .x = @intCast((ws[0].k / 128 + 3) / 4), .y = @intCast(rows), .z = ws.len },
++            .block = .{ .x = 128 },
++            .pdl = pdl,
++        }, s, &ra);
++        var ga: launch_.Args = .{};
++        ga.add(linears);
++        const wk = planOf(ws[0]).wk;
++        try launch_.launch(seg.linear[@intFromBool(wk == 8)], .{
++            .grid = .{ .x = @intCast(blocks), .z = ws.len },
++            .block = .{ .x = wk * 32 },
++            .shared = Linear.sharedBytes(ws[0], rows),
++            .pdl = pdl,
++        }, s, &ga);
++    }
++};
++
++pub fn segmentable(ws: [4]Weight) bool {
++    const wk = planOf(ws[0]).wk;
++    if (wk != 4 and wk != 8) return false;
++    for (ws) |w| {
++        const p = planOf(w);
++        if (w.codebook != .mul1 or (w.halves != 8 and w.halves != 10 and w.halves != 12) or
++            w.k != ws[0].k or w.k == 0 or w.n == 0 or w.k % 128 != 0 or w.n % 128 != 0 or
++            p.wk != wk or p.sk == 0 or (w.k / 16) % (p.sk * wk) != 0) return false;
++    }
++    return true;
++}
++
++pub const GroupScratch = struct { z: u64, counters: u64, xh: u64 };
+diff --git a/zig/src/families/inkling2/cuda_capacity.zig b/zig/src/families/inkling2/cuda_capacity.zig
+index a742b890ba..bdfd051310 100644
+--- a/zig/src/families/inkling2/cuda_capacity.zig
++++ b/zig/src/families/inkling2/cuda_capacity.zig
+@@ -37,6 +37,10 @@ const DensePlan = struct {
+         if (cuda.exl3.groupable(ws, 16)) self.grow(Dense.groupBytes(ws, 16));
+     }
+ 
++    pub fn reserveSegments(self: *DensePlan, _: cuda.Stream, ws: [4]cuda.exl3.Weight) !void {
++        self.grow(Dense.segmentBytes(ws));
++    }
++
+     pub fn reservePromptPair(self: *DensePlan, _: cuda.Stream, ws: [2]cuda.exl3.Weight) !void {
+         self.grow(Dense.groupBytes(&ws, 128));
+     }
+diff --git a/zig/src/families/inkling2/dflash2_cuda.zig b/zig/src/families/inkling2/dflash2_cuda.zig
+index 1bb7dd08b8..a52bf8111b 100644
+--- a/zig/src/families/inkling2/dflash2_cuda.zig
++++ b/zig/src/families/inkling2/dflash2_cuda.zig
+@@ -123,7 +123,10 @@ pub fn scratchBytes(rows_per_pass: usize, bf16_head: bool) usize {
+     return size;
+ }
+ 
+-const Key = struct { batch: usize, n: usize, sampled: u8 };
++// A single proposal reuses the start of the batch staging area.
++const SingleInputs = extern struct { walk: [block]u32, position: i32 };
++const Single = struct { slot: usize, rule: ?u64 };
++const Key = struct { batch: usize, n: usize, sampled: u8, single: ?Single = null };
+ const GraphCache = cuda.graph_cache.Cache(Key);
+ 
+ pub const Drafter = struct {
+@@ -145,6 +148,7 @@ pub const Drafter = struct {
+     count: usize = 0,
+     graph_engine: cuda.graph_cache.CudaEngine,
+     graphs: ?GraphCache = null,
++    single_graphs: ?GraphCache = null,
+ 
+     /// Takes ownership of weights on success.
+     pub fn init(d: *const cuda.Driver, w: w_.Weights, context: usize, rows_per_pass: usize) !Drafter {
+@@ -186,6 +190,8 @@ pub const Drafter = struct {
+     pub fn enableGraphs(d: *Drafter, a: std.mem.Allocator) void {
+         d.graphs = .init(a, d.graph_engine.engine(), .{ .max = 2 * max_batch });
+         d.graphs.?.name = "inkling2 mini dflash2 proposal";
++        d.single_graphs = .init(a, d.graph_engine.engine(), .{ .max = 2 * max_batch });
++        d.single_graphs.?.name = "inkling2 mini dflash2 single proposal";
+     }
+ 
+     pub fn reserve(d: *Drafter, count: usize) !void {
+@@ -197,6 +203,7 @@ pub const Drafter = struct {
+     }
+ 
+     pub fn deinit(d: *Drafter) void {
++        if (d.single_graphs) |*g| g.deinit();
+         if (d.graphs) |*g| g.deinit();
+         if (d.readback) |*readback| readback.free();
+         for (d.sessions[0..d.count]) |*session| session.memory.free();
+@@ -263,7 +270,8 @@ pub const Drafter = struct {
+ 
+     fn attend(d: *const Drafter, s: cuda.Stream, session: ?*const Session, i: usize, batch: usize) !void {
+         const a = d.scratch;
+-        const position = a.inputs + @offsetOf(Inputs, "position");
++        const pos_offset: usize = if (session != null) @offsetOf(SingleInputs, "position") else @offsetOf(Inputs, "position");
++        const position = a.inputs + pos_offset;
+         const kv = a.inputs + @offsetOf(Inputs, "kv") + i * @sizeOf(PtrBatch);
+         const qk = d.qkArgs(session, i, w_.heads, 0);
+         const at: dsp.AttnArgs = .{
+@@ -334,7 +342,6 @@ pub const Drafter = struct {
+         m: *const engine.Model,
+         k: *const engine.Kernels,
+         key: Key,
+-        legacy: ?Proposal,
+ 
+         fn run(ptr: *anyopaque, s: cuda.Stream) anyerror!void {
+             const b: *Block = @ptrCast(@alignCast(ptr));
+@@ -342,7 +349,7 @@ pub const Drafter = struct {
+             const a = d.scratch;
+             const k = &b.k.glue;
+             const target = b.m.w.c.text;
+-            const session = if (b.legacy) |r| &d.sessions[r.slot] else null;
++            const session = if (b.key.single) |r| &d.sessions[r.slot] else null;
+             const serial = session != null;
+             const batch = b.key.batch;
+             const rows = batch * block;
+@@ -383,8 +390,8 @@ pub const Drafter = struct {
+                 var sampled = b.key.sampled;
+                 while (sampled != 0) : (sampled &= sampled - 1) {
+                     const lane: usize = @ctz(sampled);
+-                    const rule = if (b.legacy) |r| r.rule.? else a.rules + lane * @sizeOf(Rule);
+-                    const position = a.inputs + @offsetOf(Inputs, "position") + lane * 4;
++                    const rule = if (b.key.single) |r| r.rule.? else a.rules + lane * @sizeOf(Rule);
++                    const position = a.inputs + if (serial) @offsetOf(SingleInputs, "position") else @offsetOf(Inputs, "position") + lane * 4;
+                     try b.k.draws.draw(
+                         s,
+                         a.scores + lane * w_.top_k * 2,
+@@ -403,23 +410,25 @@ pub const Drafter = struct {
+     };
+ 
+     pub fn propose(d: *Drafter, slot: usize, m: *const engine.Model, k: *const engine.Kernels, s: cuda.Stream, pending: u32, n: usize, rule: ?u64) !void {
+-        const legacy: Proposal = .{ .slot = slot, .pending = pending, .n = n, .rule = rule };
+-        try d.proposeGroup(m, k, s, &.{legacy}, legacy);
++        try d.proposeGroup(m, k, s, &.{.{ .slot = slot, .pending = pending, .n = n, .rule = rule }}, false);
+     }
+ 
+     pub fn proposeBatch(d: *Drafter, m: *const engine.Model, k: *const engine.Kernels, s: cuda.Stream, proposals: []const Proposal) !void {
+         if (proposals.len == 0) return;
+-        try d.proposeGroup(m, k, s, proposals, null);
++        try d.proposeGroup(m, k, s, proposals, true);
+     }
+ 
+-    fn proposeGroup(d: *Drafter, m: *const engine.Model, k: *const engine.Kernels, s: cuda.Stream, proposals: []const Proposal, legacy: ?Proposal) !void {
+-        var inputs: Inputs = std.mem.zeroes(Inputs);
+-        const key = try d.batchInputs(proposals, &inputs);
++    fn proposeGroup(d: *Drafter, m: *const engine.Model, k: *const engine.Kernels, s: cuda.Stream, proposals: []const Proposal, cached: bool) !void {
+         const a = d.scratch;
+-        try cuda.copy_source.enqueue(d.memory.d, a.inputs, std.mem.asBytes(&inputs), s);
+-        var b: Block = .{ .d = d, .m = m, .k = k, .key = key, .legacy = legacy };
+-        const graphs = if (legacy == null and d.graphs != null) &d.graphs.? else null;
+-        if (graphs) |g| _ = try g.run(key, s, 0, .{ .ctx = &b, .run = Block.run }) else try Block.run(&b, s);
++        const key = if (proposals.len == 1) try d.singleInputs(s, proposals[0]) else blk: {
++            var inputs: Inputs = std.mem.zeroes(Inputs);
++            const key = try d.batchInputs(proposals, &inputs);
++            try cuda.copy_source.enqueue(d.memory.d, a.inputs, std.mem.asBytes(&inputs), s);
++            break :blk key;
++        };
++        var b: Block = .{ .d = d, .m = m, .k = k, .key = key };
++        const graphs = if (key.single != null) &d.single_graphs else &d.graphs;
++        if (cached and graphs.* != null) _ = try graphs.*.?.run(key, s, 0, .{ .ctx = &b, .run = Block.run }) else try Block.run(&b, s);
+ 
+         if (d.readback == null) d.readback = try cuda.HostBuffer.alloc(d.memory.d, @sizeOf(@FieldType(Inputs, "walk")));
+         const readback = d.readback.?;
+@@ -443,6 +452,18 @@ pub const Drafter = struct {
+         }
+     }
+ 
++    fn singleInputs(d: *const Drafter, s: cuda.Stream, r: Proposal) !Key {
++        if (r.slot >= d.count) return error.BadDraftBatch;
++        if (r.n == 0 or r.n > depth) return error.BadDraftDepth;
++        const end = d.sessions[r.slot].end;
++        if (end == 0 or end > std.math.maxInt(i32) - block) return error.BadDraftDepth;
++        var input: SingleInputs = .{ .walk = @splat(w_.mask), .position = @intCast(end) };
++        input.walk[0] = r.pending;
++        try cuda.copy_source.enqueue(d.memory.d, d.scratch.inputs, std.mem.asBytes(&input), s);
++        const rule = if ((r.rule orelse 0) != 0) r.rule else null;
++        return .{ .batch = 1, .n = r.n, .sampled = @intFromBool(rule != null), .single = .{ .slot = r.slot, .rule = rule } };
++    }
++
+     fn batchInputs(d: *const Drafter, proposals: []const Proposal, inputs: *Inputs) !Key {
+         if (proposals.len > max_batch) return error.BadDraftBatch;
+         const n = proposals[0].n;
+diff --git a/zig/src/families/inkling2/kernels.zig b/zig/src/families/inkling2/kernels.zig
+index 37f9a83f45..e15681c107 100644
+--- a/zig/src/families/inkling2/kernels.zig
++++ b/zig/src/families/inkling2/kernels.zig
+@@ -21,8 +21,6 @@ pub const prompt_pairs = 128;
+ pub const prompt_threads = 256;
+ pub const prompt_shared_fp8 = 2 * tile_keys * head_dim * 2;
+ pub const prompt_shared = 3 * prompt_shared_fp8;
+-const pipeline_threads = 128;
+-const pipeline_pairs = pipeline_threads / 2;
+ const pipeline_shared = 4 * tile_keys * (head_dim + @sizeOf(f32)) + tile_keys * head_dim * 2;
+ pub const sliding_prompt_min_rows = 64;
+ pub const prefetch_shared_fp8 = 2 * tile_keys * ((head_dim + 8) * 2 + head_dim + @sizeOf(f32));
+@@ -248,8 +246,8 @@ pub fn attend(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stride: u32,
+             for ([_]u32{ r.heads, r.kv_heads, l.ring, l.window, l.chunk }) |v| p.add(int(v));
+             p.add(scale);
+             if (pipeline) if (k.attn_slide_pipeline) |f| {
+-                const blocks = std.math.divCeil(u32, r.rows * (r.heads / r.kv_heads), pipeline_pairs) catch unreachable;
+-                return goShared(f, s, .{ .x = blocks, .y = r.kv_heads }, pipeline_threads, pipeline_shared, &p);
++                const blocks = std.math.divCeil(u32, r.rows * (r.heads / r.kv_heads), prompt_pairs) catch unreachable;
++                return goShared(f, s, .{ .x = blocks, .y = r.kv_heads }, prompt_threads, pipeline_shared, &p);
+             };
+             const blocks = std.math.divCeil(u32, r.rows * (r.heads / r.kv_heads), prompt_pairs) catch unreachable;
+             return goShared(slide[@intFromBool(fp8)], s, .{ .x = blocks, .y = r.kv_heads }, prompt_threads, if (fp8) prompt_shared_fp8 else prompt_shared, &p);
+@@ -278,13 +276,11 @@ pub fn attend(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stride: u32,
+         for ([_]u32{ r.heads, r.kv_heads, l.ring, l.chunk, 0, stride }) |v| p.add(int(v));
+         p.add(scale);
+         const fast = if (pipeline) k.attn_prompt_pipeline else null;
+-        const pairs: u32 = if (fast != null) pipeline_pairs else prompt_pairs;
+-        const threads: u32 = if (fast != null) pipeline_threads else prompt_threads;
+-        const blocks = std.math.divCeil(u32, r.rows * (r.heads / r.kv_heads), pairs) catch unreachable;
++        const blocks = std.math.divCeil(u32, r.rows * (r.heads / r.kv_heads), prompt_pairs) catch unreachable;
+         const fp8 = kv.format == .fp8;
+         const f = fast orelse if (fp8) k.attn_prompt_fp8 else k.attn_prompt;
+         const shared: u32 = if (fast != null) pipeline_shared else if (fp8) prompt_shared_fp8 else prompt_shared;
+-        try goShared(f, s, .{ .x = blocks, .y = r.kv_heads, .z = stride }, threads, shared, &p);
++        try goShared(f, s, .{ .x = blocks, .y = r.kv_heads, .z = stride }, prompt_threads, shared, &p);
+     } else { // a block a chunk, its sub-chunks folded in order
+         for ([_]u32{ r.heads, r.kv_heads, l.ring, l.chunk, 0, stride }) |v| a.add(int(v));
+         a.add(scale);
+diff --git a/zig/src/families/inkling2/loop_backend.zig b/zig/src/families/inkling2/loop_backend.zig
+index e443c173b0..7ddfa27097 100644
+--- a/zig/src/families/inkling2/loop_backend.zig
++++ b/zig/src/families/inkling2/loop_backend.zig
+@@ -1,5 +1,6 @@
+ //! Inkling 2 Mini lane execution and snapshot adapter.
+ const std = @import("std");
++const lazy_head = @import("loop_lazy_head.zig");
+ const cuda = @import("cuda");
+ const lanes = @import("lanes");
+ const engine = @import("loop_engine.zig");
+@@ -92,7 +93,7 @@ pub const Backend = struct {
+             g.deinit();
+             b.graphs = null;
+         }
+-        try g.warm(b.m, b.k, b.s, 1, false, false);
++        try g.warm(b.m, b.k, b.s, 1, false, 0);
+         const d = if (b.drafter) |*d| d else return;
+         if (d.* == .dflash2)
+             b.shared_block_streams = try environment.read(u32, "TF_INKLING2_DFLASH2_SHARED", draft_runtime.max_batch);
+@@ -101,10 +102,10 @@ pub const Backend = struct {
+         b.m.capture_taps = true;
+         defer b.m.capture_taps = false;
+         const max = @min(b.costs.len, b.m.context);
+-        const lazy = d.* == .dflash2 and b.m.lazy_head != null;
++        const lazy_k: u8 = @intFromBool(d.* == .dflash2 and b.m.lazy_head != null);
+         const samples: usize = if (d.* == .dflash2) 3 else 1;
+         for (1..max + 1) |width| {
+-            const verify_ms = try g.price(b.m, b.k, b.s, io, width, lazy, samples);
++            const verify_ms = try g.price(b.m, b.k, b.s, io, width, lazy_k, samples);
+             var propose_ms: f64 = 0;
+             if (width > 1) {
+                 const session = d.session(0);
+@@ -132,21 +133,21 @@ pub const Backend = struct {
+     }
+ 
+     pub fn decode(b: *Backend, tokens: []const u32, position: usize, record: bool) !void {
+-        try b.decodeOne(tokens, position, record, false);
++        try b.decodeOne(tokens, position, record, 0);
+     }
+ 
+-    fn decodeOne(b: *Backend, tokens: []const u32, position: usize, record: bool, lazy: bool) !void {
++    fn decodeOne(b: *Backend, tokens: []const u32, position: usize, record: bool, lazy_k: u8) !void {
+         const chain: round.Chain = .{ .slot = b.m.slot, .position = position, .tokens = tokens, .record = record };
+-        try b.decodeRoundMode(&.{chain}, tokens.len, b.m.capture_taps, lazy);
++        try b.decodeRoundMode(&.{chain}, tokens.len, b.m.capture_taps, lazy_k);
+     }
+ 
+     pub fn decodeRound(b: *Backend, chains: []const round.Chain, rows: usize, taps: bool) !void {
+-        try b.decodeRoundMode(chains, rows, taps, false);
++        try b.decodeRoundMode(chains, rows, taps, 0);
+     }
+ 
+-    fn decodeRoundMode(b: *Backend, chains: []const round.Chain, rows: usize, taps: bool, lazy: bool) !void {
+-        if (b.graphs) |*g| return g.forward(b.m, b.k, b.s, chains, rows, taps, lazy);
+-        try round.execute(b.m, b.k, b.s, try round.prepareDecode(b.m, b.s, chains, rows, taps, lazy));
++    fn decodeRoundMode(b: *Backend, chains: []const round.Chain, rows: usize, taps: bool, lazy_k: u8) !void {
++        if (b.graphs) |*g| return g.forward(b.m, b.k, b.s, chains, rows, taps, lazy_k);
++        try round.execute(b.m, b.k, b.s, try round.prepareDecode(b.m, b.s, chains, rows, taps, lazy_k));
+     }
+ 
+     pub fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, m: *Model, k: *Kernels, s: cuda.Stream) !Backend {
+@@ -448,7 +449,7 @@ pub const Backend = struct {
+         const l = try b.laneOf(s);
+         const token = try b.feed(value);
+         if (position != l.len + 1) return error.PositionMismatch;
+-        try b.decodeOne(&.{token}, l.len, false, !l.sampled and s.logprobs == null and s.grammar == null);
++        try b.decodeOne(&.{token}, l.len, false, lazy_head.decodeTopK(s, l.sampled));
+         l.len += 1;
+         const h = b.next;
+         try b.drawRows(l, b.m.s.logits, 1, position, b.handle());
+@@ -461,7 +462,7 @@ pub const Backend = struct {
+         var chains: [engine.max_slots]round.Chain = undefined;
+         var rows: usize = 0;
+         var taps = false;
+-        var lazy = true;
++        var lazy_k: u8 = 1;
+         for (windows, chains[0..windows.len]) |w, *chain| {
+             if (w.parents != null) return error.ChainsOnly;
+             const l = try b.laneOf(w.stream);
+@@ -481,9 +482,10 @@ pub const Backend = struct {
+             chain.* = .{ .slot = b.m.slot, .position = l.base, .tokens = l.rows.items, .record = n > 1 };
+             rows += n;
+             taps = taps or b.m.capture_taps;
+-            lazy = lazy and !l.sampled and w.masks.len == 0 and w.stream.logprobs == null and w.stream.grammar == null;
++            const k = if (w.masks.len == 0) lazy_head.decodeTopK(w.stream, l.sampled) else 0;
++            lazy_k = if (k == 0 or lazy_k == 0) 0 else @max(lazy_k, k);
+         }
+-        try b.decodeRoundMode(chains[0..windows.len], rows, taps, lazy);
++        try b.decodeRoundMode(chains[0..windows.len], rows, taps, lazy_k);
+         const v: usize = b.m.w.c.text.unpadded_vocab;
+         var row0: usize = 0;
+         for (windows, chains[0..windows.len]) |w, chain| {
+diff --git a/zig/src/families/inkling2/loop_exl3_experts.zig b/zig/src/families/inkling2/loop_exl3_experts.zig
+index 2b6726483a..6c9da4f7af 100644
+--- a/zig/src/families/inkling2/loop_exl3_experts.zig
++++ b/zig/src/families/inkling2/loop_exl3_experts.zig
+@@ -55,6 +55,148 @@ const Gm = struct {
+     }
+ };
+ 
++const MxExperts = struct {
++    dequant: cuda.Function,
++    gateup: cuda.Function,
++    down: cuda.Function,
++
++    const tile = 128;
++    const tile_bytes = 528;
++    const shared = 3 * (tile * 33 + 8 * tile_bytes);
++    const gate_shared = 3 * 2 * (tile / 2 * 33 + 8 * tile_bytes);
++    const bytes = 2 * 128 * 2304 * 1152 / 512 * tile_bytes;
++
++    fn load(image: cuda.Module) !MxExperts {
++        const gateup = try image.function("tf_ink2_exl3_mxfp8_gateup");
++        return .{
++            .dequant = try image.function("tf_ink2_exl3_dequant_mxfp8_experts"),
++            .gateup = gateup,
++            .down = try image.function("tf_ink2_exl3_mxfp8_down"),
++        };
++    }
++
++    fn unpack(mx: MxExperts, s: cuda.Stream, a: ProjectArgs, ptr: u64, k: usize, n: usize, mats: u32) !void {
++        const Args = extern struct { t0: u64, t1: u64, k2_0: u64, k2_1: u64, weights: u64, experts: i32, k: i32, n: i32 };
++        const tiles = k / 32 * (n / 16);
++        var args: launch.Args = .{};
++        args.add(Args{
++            .t0 = a.t0,
++            .t1 = if (mats == 2) a.t1 else 0,
++            .k2_0 = a.k2_0,
++            .k2_1 = if (mats == 2) a.k2_1 else 0,
++            .weights = ptr,
++            .experts = a.experts,
++            .k = @intCast(k),
++            .n = @intCast(n),
++        });
++        try launch.launch(mx.dequant, .{
++            .grid = .{ .x = @intCast((tiles + 3) / 4), .y = @intCast(a.experts), .z = mats },
++            .block = .{ .x = 128 },
++        }, s, &args);
++    }
++};
++
++pub const MxDense = struct {
++    dequant: cuda.Function,
++    rotate: cuda.Function,
++    project: cuda.Function,
++    ptr: u64 = 0,
++
++    pub const tile = MxExperts.tile;
++    pub const shared = MxExperts.shared;
++    pub const bytes = 8 * 1024 * 1024;
++    pub const tile_bytes = MxExperts.tile_bytes;
++
++    fn load(image: cuda.Module) !MxDense {
++        return .{
++            .dequant = try image.function("tf_ink2_exl3_dequant_mxfp8_dense"),
++            .rotate = try image.function("tf_ink2_exl3_rot_mxfp8_dense"),
++            .project = try image.function("tf_ink2_exl3_mxfp8_dense"),
++        };
++    }
++};
++
++// The expert module owns both the scratch and the dense functions in its image.
++const MxScratch = struct {
++    next: ?*MxScratch = null,
++    d: *const cuda.Driver,
++    context: cuda.abi.Context,
++    dense: ?MxDense,
++    buffer: ?cuda.DeviceBuffer = null,
++    stream: ?cuda.Stream = null,
++    failed: bool = false,
++
++    fn create(image: cuda.Module, dense: ?MxDense) !*MxScratch {
++        const d = image.d;
++        var context: cuda.abi.Context = null;
++        try d.check(d.api.cuCtxGetCurrent(&context), "cuCtxGetCurrent");
++        const scratch = try std.heap.page_allocator.create(MxScratch);
++        lockScratch();
++        defer scratch_lock.unlock();
++        scratch.* = .{ .d = d, .context = context, .dense = dense, .next = scratches };
++        scratches = scratch;
++        return scratch;
++    }
++
++    fn destroy(scratch: *MxScratch) void {
++        lockScratch();
++        defer scratch_lock.unlock();
++        var link = &scratches;
++        while (link.* != scratch) link = &link.*.?.next;
++        link.* = scratch.next;
++        if (scratch.buffer) |*b| b.free();
++        std.heap.page_allocator.destroy(scratch);
++    }
++
++    // A model queues its projections in order on one stream. Capture and other streams use the zero-scratch path.
++    fn acquire(scratch: *MxScratch, s: cuda.Stream, bytes: usize) ?u64 {
++        if (scratch.failed or (scratch.stream != null and scratch.stream.?.handle != s.handle)) return null;
++        var capture: cuda.abi.CaptureStatus = .none;
++        if (s.d.api.cuStreamIsCapturing(s.handle, &capture) != cuda.abi.success or capture != .none) return null;
++        if (scratch.buffer) |b| if (b.len >= bytes) return b.ptr;
++
++        // When a dense projection used the small allocation first, release it before growing.
++        if (scratch.buffer) |*b| {
++            b.free(); // cuMemFree waits for work using this allocation.
++            scratch.buffer = null;
++        }
++        var free: usize = 0;
++        var total: usize = 0;
++        const gib = 1024 * 1024 * 1024;
++        scratch.failed = true;
++        if (s.d.api.cuMemGetInfo_v2(&free, &total) != cuda.abi.success or total < 20 * gib or free < 2 * gib) return null;
++        scratch.buffer = cuda.DeviceBuffer.allocVia(s.d, bytes, null) catch return null;
++        scratch.stream = s;
++        scratch.failed = false;
++        return scratch.buffer.?.ptr;
++    }
++};
++
++var scratch_lock: std.atomic.Mutex = .unlocked;
++var scratches: ?*MxScratch = null;
++
++fn lockScratch() void {
++    while (!scratch_lock.tryLock()) std.Thread.yield() catch {};
++}
++
++pub fn denseMxfp8(s: cuda.Stream) ?MxDense {
++    lockScratch();
++    defer scratch_lock.unlock();
++    var context: cuda.abi.Context = null;
++    if (s.d.api.cuCtxGetCurrent(&context) != cuda.abi.success) return null;
++    var found: ?*MxScratch = null;
++    var node = scratches;
++    while (node) |scratch| : (node = scratch.next) {
++        if (scratch.d != s.d or scratch.context != context) continue;
++        if (found != null) return null;
++        found = scratch;
++    }
++    const scratch = found orelse return null;
++    var dense = scratch.dense orelse return null;
++    dense.ptr = scratch.acquire(s, MxDense.bytes) orelse return null;
++    return dense;
++}
++
+ const RotArgs = extern struct {
+     x: u64,
+     pick: u64,
+@@ -100,6 +242,8 @@ pub const Kernels = struct {
+     router: grouped.Router,
+     resident: ?ex.Resident = null,
+     gm: ?Gm = null,
++    mx: ?MxExperts = null,
++    mx_scratch: ?*MxScratch = null,
+ 
+     pub fn load(d: *const cuda.Driver) !Kernels {
+         var main = try ex.Experts.load(d);
+@@ -111,12 +255,26 @@ pub const Kernels = struct {
+         const sm = try d.currentCapability();
+         var resident: ?ex.Resident = null;
+         var gm: ?Gm = null;
++        var mx: ?MxExperts = null;
++        var mx_scratch: ?*MxScratch = null;
++        errdefer if (mx_scratch) |scratch| scratch.destroy();
+         if ((sm == 120 or sm == 121) and cuda.kernels.inkling2_exl3_batch.len != 0) {
+             batch = try cuda.Module.load(d, cuda.kernels.inkling2_exl3_batch);
+             const raw = @import("sys").environment.Process.get(.{}, "TF_INKLING2_EXL3_GM") orelse "mxfp8";
+             const mode = std.meta.stringToEnum(GmMode, raw) orelse return error.BadExpertGmMode;
+             gm = try Gm.load(batch.?, mode);
++            const expert_scratch = if (@import("sys").environment.Process.get(.{}, "TF_INKLING2_EXL3_MXFP8_SCRATCH")) |raw_s|
++                std.mem.eql(u8, raw_s, "1") or std.mem.eql(u8, raw_s, "true")
++            else
++                false;
++            if (expert_scratch and mode == .mxfp8) mx = try MxExperts.load(batch.?);
++            const dense = if (try scratchFlag("TF_INKLING2_PFDENSE_MXFP8"))
++                try MxDense.load(batch.?)
++            else
++                null;
++            if (mx != null or dense != null) mx_scratch = try MxScratch.create(batch.?, dense);
+             // The desktop decode and Spark prefill variants are selected independently.
++            main.x3ld = try ex.Experts.VectorLoads.resolve(main.mod, batch.?);
+             if (sm == 120) main.short = try batch.?.function("tf_exl3_grouped_short_2");
+             if (sm == 121) {
+                 main.prefill = try batch.?.function("tf_exl3_grouped_prefill_2");
+@@ -135,16 +293,33 @@ pub const Kernels = struct {
+             if (try @import("sys").environment.read(bool, "TF_INKLING2_PREFILL_EXPERTS", false))
+                 main.prefill_128 = try batch.?.function("tf_exl3_grouped_prefill_128_2");
+         }
+-        return .{ .main = main, .mod = mod, .batch = batch, .router = try grouped.Router.resolve(mod), .resident = resident, .gm = gm };
++        return .{
++            .main = main,
++            .mod = mod,
++            .batch = batch,
++            .router = try grouped.Router.resolve(mod),
++            .resident = resident,
++            .gm = gm,
++            .mx = mx,
++            .mx_scratch = mx_scratch,
++        };
+     }
+ 
+     pub fn unload(k: *Kernels) void {
++        if (k.mx_scratch) |scratch| scratch.destroy();
+         if (k.batch) |*batch| batch.unload();
+         k.mod.unload();
+         k.main.unload();
+     }
+ };
+ 
++fn scratchFlag(name: [:0]const u8) !bool {
++    const raw = @import("sys").environment.Process.get(.{}, name) orelse "1";
++    if (std.mem.eql(u8, raw, "0")) return false;
++    if (std.mem.eql(u8, raw, "1")) return true;
++    return error.BadExpertScratchFlag;
++}
++
+ fn align256(n: usize) usize {
+     return (n + 255) / 256 * 256;
+ }
+@@ -182,7 +357,7 @@ pub fn run(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits: Bit
+     if (bits.lo < 2 or bits.hi > 16 or bits.lo > bits.hi) return error.BadExpertBits; // core decodes 1 to 8 bits
+     const mini = l.dims == 2304 and l.width == 1152;
+     if (rows >= gm_from and mini and bits.lo >= 4 and bits.hi <= 12 and wts != 0 and out != 0) {
+-        if (e.gm) |gm| return runGm(gm, e.router, s, l, caps, x, x_stride, x_dtype, pick, wts, rows, out, sc);
++        if (e.gm) |gm| return runGm(e, gm, s, l, caps, x, x_stride, x_dtype, pick, wts, rows, out, sc);
+     }
+     var c = l;
+     c.act_mode = 3;
+@@ -199,15 +374,28 @@ pub fn run(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits: Bit
+         8
+     else
+         16;
+-    const it: ex.Items = .{ .router = &e.router, .plan = planAt(l, sc), .tile = tile, .resident = resident };
++    const it: ex.Items = .{
++        .router = &e.router,
++        .plan = planAt(l, sc),
++        .tile = tile,
++        .resident = resident,
++        .vector = mini and bits.lo >= 6 and bits.hi <= 8,
++    };
+     try e.main.runWith(s, c, x, x_stride, x_dtype, pick, wts, rows, out, sc, 0, it);
+ }
+ 
+-fn runGm(gm: Gm, router: grouped.Router, s: cuda.Stream, l: ex.Layer, caps: Caps, x: u64, stride: usize, dtype: ex.DType, pick: u64, wts: u64, rows: usize, out: u64, sc: ex.Scratch) !void {
++fn runGm(e: *const Kernels, gm: Gm, s: cuda.Stream, l: ex.Layer, caps: Caps, x: u64, stride: usize, dtype: ex.DType, pick: u64, wts: u64, rows: usize, out: u64, sc: ex.Scratch) !void {
+     const plan = planAt(l, sc);
+     const pairs = rows * sc.slots;
+-    const items: u32 = @intCast(grouped.maxItems(pairs, l.experts + 1, Gm.tile));
+-    try router.route(s, pick, pairs, l.experts + 1, Gm.tile, plan);
++    const ptr = if (e.mx != null and l.experts == 128) blk: {
++        lockScratch();
++        defer scratch_lock.unlock();
++        break :blk e.mx_scratch.?.acquire(s, MxExperts.bytes);
++    } else null;
++    const mx = if (ptr != null) e.mx else null;
++    const tile: usize = if (mx != null) MxExperts.tile else Gm.tile;
++    const items: u32 = @intCast(grouped.maxItems(pairs, l.experts + 1, tile));
++    try e.router.route(s, pick, pairs, l.experts + 1, tile, plan);
+     var args: launch.Args = .{};
+     args.add(RotArgs{
+         .x = x,
+@@ -247,10 +435,14 @@ fn runGm(gm: Gm, router: grouped.Router, s: cuda.Stream, l: ex.Layer, caps: Caps
+     };
+     args = .{};
+     args.add(project);
+-    try launch.launch(gm.gateup, .{
+-        .grid = .{ .x = items, .y = @intCast(l.width / Gm.cols) },
++    if (mx) |kernels| {
++        try kernels.unpack(s, project, ptr.?, l.dims, l.width, 2);
++        args.add(ptr.?);
++    }
++    try launch.launch(if (mx) |kernels| kernels.gateup else gm.gateup, .{
++        .grid = .{ .x = items, .y = @intCast(l.width / Gm.cols), .z = if (mx != null) 2 else 1 },
+         .block = .{ .x = Gm.threads },
+-        .shared = gm.gate_shared,
++        .shared = if (mx != null) MxExperts.gate_shared else gm.gate_shared,
+     }, s, &args);
+ 
+     // Inkling's EXL3 convolution reads FP32 and does the BF16 rounding itself.
+@@ -262,10 +454,14 @@ fn runGm(gm: Gm, router: grouped.Router, s: cuda.Stream, l: ex.Layer, caps: Caps
+     project.sv0 = l.svh_d;
+     args = .{};
+     args.add(project);
+-    try launch.launch(gm.down, .{
++    if (mx) |kernels| {
++        try kernels.unpack(s, project, ptr.?, l.width, l.dims, 1);
++        args.add(ptr.?);
++    }
++    try launch.launch(if (mx) |kernels| kernels.down else gm.down, .{
+         .grid = .{ .x = items, .y = @intCast(l.dims / Gm.cols) },
+         .block = .{ .x = Gm.threads },
+-        .shared = gm.down_shared,
++        .shared = if (mx != null) MxExperts.shared else gm.down_shared,
+     }, s, &args);
+ }
+ 
+diff --git a/zig/src/families/inkling2/loop_graphs.zig b/zig/src/families/inkling2/loop_graphs.zig
+index 48a49245fd..19e0dd0e44 100644
+--- a/zig/src/families/inkling2/loop_graphs.zig
++++ b/zig/src/families/inkling2/loop_graphs.zig
+@@ -26,7 +26,7 @@ pub const Graphs = struct {
+         g.cache.deinit();
+     }
+ 
+-    pub fn forward(g: *Graphs, m: *engine.Model, k: *engine.Kernels, s: cuda.Stream, chains: []const round.Chain, heads: usize, taps: bool, lazy: bool) !void {
++    pub fn forward(g: *Graphs, m: *engine.Model, k: *engine.Kernels, s: cuda.Stream, chains: []const round.Chain, heads: usize, taps: bool, lazy_k: u8) !void {
+         const Body = struct {
+             model: *engine.Model,
+             kernels: *engine.Kernels,
+@@ -37,13 +37,13 @@ pub const Graphs = struct {
+                 try round.execute(b.model, b.kernels, stream, b.shape);
+             }
+         };
+-        const shape = try round.prepareDecode(m, s, chains, heads, taps, lazy);
++        const shape = try round.prepareDecode(m, s, chains, heads, taps, lazy_k);
+         var body: Body = .{ .model = m, .kernels = k, .shape = shape };
+         const cache = if (shape.count > 1 and shape.rows > shape.count and g.verify_cache != null) &g.verify_cache.? else &g.cache;
+         _ = try cache.run(shape, s, 0, .{ .ctx = &body, .run = Body.run });
+     }
+ 
+-    pub fn warm(g: *Graphs, m: *engine.Model, k: *engine.Kernels, s: cuda.Stream, width: usize, record: bool, lazy: bool) !void {
++    pub fn warm(g: *Graphs, m: *engine.Model, k: *engine.Kernels, s: cuda.Stream, width: usize, record: bool, lazy_k: u8) !void {
+         if (!g.cache.settings.on or width > m.context) return;
+         const zeros: [engine.window_rows]u32 = @splat(0);
+         try m.reset(s);
+@@ -51,22 +51,22 @@ pub const Graphs = struct {
+         try s.synchronize();
+         try m.reset(s);
+         const chain: round.Chain = .{ .slot = m.slot, .position = 0, .tokens = zeros[0..width], .record = record };
+-        try g.forward(m, k, s, &.{chain}, width, m.capture_taps, lazy);
++        try g.forward(m, k, s, &.{chain}, width, m.capture_taps, lazy_k);
+         try s.synchronize();
+         try m.reset(s);
+     }
+ 
+     /// Price warmed greedy verify graphs so the first request does not learn their capture time.
+-    pub fn price(g: *Graphs, m: *engine.Model, k: *engine.Kernels, s: cuda.Stream, io: std.Io, width: usize, lazy: bool, samples: usize) !f64 {
++    pub fn price(g: *Graphs, m: *engine.Model, k: *engine.Kernels, s: cuda.Stream, io: std.Io, width: usize, lazy_k: u8, samples: usize) !f64 {
+         const zeros: [engine.window_rows]u32 = @splat(0);
+         const chain: round.Chain = .{ .slot = m.slot, .position = 0, .tokens = zeros[0..width], .record = width > 1 };
+-        try g.warm(m, k, s, width, chain.record, lazy);
++        try g.warm(m, k, s, width, chain.record, lazy_k);
+         var times: [3]f64 = undefined;
+         for (times[0..samples]) |*ms| {
+             try m.reset(s);
+             try s.synchronize();
+             const t = std.Io.Clock.awake.now(io);
+-            try g.forward(m, k, s, &.{chain}, width, m.capture_taps, lazy);
++            try g.forward(m, k, s, &.{chain}, width, m.capture_taps, lazy_k);
+             try s.synchronize();
+             ms.* = elapsed(io, t);
+         }
+diff --git a/zig/src/families/inkling2/loop_kernels.zig b/zig/src/families/inkling2/loop_kernels.zig
+index c3eeb2481e..39f31ed969 100644
+--- a/zig/src/families/inkling2/loop_kernels.zig
++++ b/zig/src/families/inkling2/loop_kernels.zig
+@@ -75,6 +75,13 @@ pub const Kernels = struct {
+ 
+     pub fn projectAttention(k: *Kernels, s: cuda.Stream, p: pack.Projections, x: [3]u64, out: [4]u64, rows: usize, prompt: bool) !void {
+         const d = &k.dense.?;
++        if ((!prompt or rows <= 16) and try d.decodeSegments(
++            s,
++            .{ p.q, p.k, p.v, p.gate },
++            .{ x[0], x[1], x[2], x[0] },
++            out,
++            rows,
++        )) return;
+         const qg = [2]cuda.exl3.Weight{ p.q, p.gate };
+         const kv = [2]cuda.exl3.Weight{ p.k, p.v };
+         const use_dense = k.prompt_dense != null and (prompt_projections.Dense.match(d, p.q) or
+@@ -113,6 +120,7 @@ pub const Kernels = struct {
+ pub fn reserveProjections(dense: anytype, s: cuda.Stream, p: pack.Projections) !void {
+     for ([_]cuda.exl3.Weight{ p.q, p.k, p.v, p.o, p.gate }) |w| try dense.reserve(s, w);
+     try dense.reserveGroup(s, &.{ p.q, p.k, p.v });
++    try dense.reserveSegments(s, .{ p.q, p.k, p.v, p.gate });
+     const qg = [2]cuda.exl3.Weight{ p.q, p.gate };
+     const kv = [2]cuda.exl3.Weight{ p.k, p.v };
+     if (prompt_projections.enabled() and prompt_projections.compatible(qg) and prompt_projections.compatible(kv)) {
+diff --git a/zig/src/families/inkling2/loop_lazy_head.zig b/zig/src/families/inkling2/loop_lazy_head.zig
+index 850a3b1e97..142dbfb89d 100644
+--- a/zig/src/families/inkling2/loop_lazy_head.zig
++++ b/zig/src/families/inkling2/loop_lazy_head.zig
+@@ -1,4 +1,4 @@
+-//! Mini's certified greedy head using an E4M3 proxy, outward score bounds and exact BF16 candidate dots.
++//! Mini's certified top-k head using an E4M3 proxy, outward score bounds and exact BF16 candidate dots.
+ 
+ // Copyright 2026 MiaAI-Lab
+ const std = @import("std");
+@@ -6,10 +6,29 @@ const cuda = @import("cuda");
+ 
+ pub const max_rows = 128;
+ const candidates = 256;
++pub const max_top_k = 64;
++const sampled_candidates = 512;
++const tile = 2048;
+ const min_rank = 0x007f; // ordered BF16 bytes for negative infinity
+ const max_rank = 0xff80;
+ const rank_count = max_rank - min_rank + 1;
+ 
++pub fn decodeTopK(s: *const @import("lanes").Stream, sampled: bool) u8 {
++    if (s.logprobs != null or s.grammar != null or s.penalties.active()) return 0;
++    if (!sampled) return 1;
++    // Sampled decode with heads >= 2 is faster through BF16 tensor-core unembed than top-k shortlist certification.
++    const allow_sampled = if (@import("sys").environment.Process.get(.{}, "TF_INKLING2_LAZY_SAMPLED")) |raw_s|
++        std.mem.eql(u8, raw_s, "1") or std.mem.eql(u8, raw_s, "true")
++    else
++        false;
++    if (!allow_sampled) return 0;
++    const sampling = s.sampling orelse return 0;
++    if (sampling.top_k == 0 or sampling.top_k > max_top_k) return 0;
++    // Positive FP32 scaling in this range preserves distinct finite BF16 scores for Mini's logit cap.
++    if (sampling.temperature < 0x1p-16 or sampling.temperature > 0x1p16) return 0;
++    return @intCast(@max(2, sampling.top_k)); // sampled K=1 still needs the BF16 softcap tie set
++}
++
+ pub fn enabled() bool {
+     return @import("sys").environment.read(bool, "TF_INKLING2_LAZY_HEAD", true) catch false;
+ }
+@@ -24,7 +43,12 @@ pub fn codeBytes(n: usize, k: usize) usize {
+ 
+ pub fn allocationBytes(n: usize, k: usize) usize {
+     if (!eligible(n, k)) return 0;
+-    return codeBytes(n, k) + n * 4 + rank_count * 2 + max_rows * (3 * 4 + candidates * 4);
++    return codeBytes(n, k) + n * 4 + 2 * rank_count * 2 +
++        max_rows * (3 * 4 + sampled_candidates * 4 + tiles(n) * max_top_k * 2);
++}
++
++fn tiles(n: usize) usize {
++    return (n + tile - 1) / tile;
+ }
+ 
+ fn int(value: usize) i32 {
+@@ -98,16 +122,29 @@ fn makeCutoffs(scores: []const f32, suffix: []f32, cutoffs: []u16) !void {
+ const Device = struct {
+     coeff: u64,
+     cutoffs: u64,
++    sampled_cutoffs: u64,
+     norm: u64,
+     floor: u64,
+     counts: u64,
+     picks: u64,
++    partials: u64,
+ 
+     fn layout(ptr: u64, n: usize, k: usize) Device {
+         const coeff = ptr + codeBytes(n, k);
+         const cutoffs = coeff + n * 4;
+-        const norm = cutoffs + rank_count * 2;
+-        return .{ .coeff = coeff, .cutoffs = cutoffs, .norm = norm, .floor = norm + max_rows * 4, .counts = norm + max_rows * 8, .picks = norm + max_rows * 12 };
++        const sampled_cutoffs = cutoffs + rank_count * 2;
++        const norm = sampled_cutoffs + rank_count * 2;
++        const picks = norm + max_rows * 12;
++        return .{
++            .coeff = coeff,
++            .cutoffs = cutoffs,
++            .sampled_cutoffs = sampled_cutoffs,
++            .norm = norm,
++            .floor = norm + max_rows * 4,
++            .counts = norm + max_rows * 8,
++            .picks = picks,
++            .partials = picks + max_rows * sampled_candidates * 4,
++        };
+     }
+ };
+ 
+@@ -116,7 +153,7 @@ pub const Head = struct {
+     mod: cuda.Module,
+     lane: cuda.qmmf.Lane,
+     weight: cuda.qmmf.Weight,
+-    funcs: [4]cuda.Function,
++    funcs: [6]cuda.Function,
+     device: Device,
+     cap: f32,
+ 
+@@ -153,6 +190,8 @@ pub const Head = struct {
+                 try mod.function("tf_ink2_lazy_floor"),
+                 try mod.function("tf_ink2_lazy_select"),
+                 try mod.function("tf_ink2_lazy_exact"),
++                try mod.function("tf_ink2_lazy_floor_topk"),
++                try mod.function("tf_ink2_lazy_floor_merge"),
+             },
+         };
+     }
+@@ -163,33 +202,50 @@ pub const Head = struct {
+         head.buffer.free();
+     }
+ 
+-    /// The returned row is for greedy draws only. Every retained logit has the dense head's exact value.
+-    pub fn forward(head: *const Head, s: cuda.Stream, x: u64, weights: u64, rows: usize, logits: u64) !void {
+-        if (rows == 0 or rows > max_rows) return error.Inkling2FP8HeadShape;
++    /// Every retained logit has the dense head's exact value. K=1 uses the FP32 greedy cutoff.
++    pub fn forward(head: *const Head, s: cuda.Stream, x: u64, weights: u64, rows: usize, logits: u64, top_k: u8) !void {
++        if (rows == 0 or rows > max_rows or top_k == 0 or top_k > max_top_k) return error.Inkling2FP8HeadShape;
+         const d = head.device;
+         const n = int(head.weight.n);
+         const k = int(head.weight.k);
++        const limit: usize = if (top_k == 1) candidates else sampled_candidates;
+         var a: cuda.Args = .{};
+         a.add(x);
+         a.add(k);
+         for ([_]u64{ d.norm, d.floor, d.counts }) |p| a.add(p);
+-        a.add(int(candidates));
++        a.add(int(limit));
+         try go(head.funcs[0], s, rows, 1, &a);
+         try head.lane.matmulOut(s, x, head.weight.k, rows, head.weight, logits, .f32, 0);
+         a = .{};
+-        for ([_]u64{ logits, d.coeff, d.norm, d.floor }) |p| a.add(p);
+-        a.add(n);
+-        try go(head.funcs[1], s, 96, rows, &a);
++        for ([_]u64{ logits, d.coeff, d.norm }) |p| a.add(p);
++        if (top_k == 1) {
++            a.add(d.floor);
++            a.add(n);
++            try go(head.funcs[1], s, 96, rows, &a);
++        } else {
++            const nt = tiles(head.weight.n);
++            const count = int(@min(top_k, head.weight.n));
++            a.add(d.partials);
++            a.add(n);
++            a.add(count);
++            try go(head.funcs[4], s, nt, rows, &a);
++            a = .{};
++            for ([_]u64{ d.partials, d.norm, d.floor }) |p| a.add(p);
++            a.add(int(nt));
++            a.add(count);
++            try go(head.funcs[5], s, rows, 1, &a);
++        }
+         a = .{};
+-        for ([_]u64{ logits, d.coeff, d.norm, d.floor, d.cutoffs }) |p| a.add(p);
++        const cutoffs = if (top_k == 1) d.cutoffs else d.sampled_cutoffs;
++        for ([_]u64{ logits, d.coeff, d.norm, d.floor, cutoffs }) |p| a.add(p);
+         a.add(n);
+         a.add(d.counts);
+         a.add(d.picks);
+-        a.add(int(candidates));
++        a.add(int(limit));
+         try go(head.funcs[2], s, 96, rows, &a);
+         a = .{};
+         for ([_]u64{ x, weights, logits, d.counts, d.picks }) |p| a.add(p);
+-        for ([_]i32{ int(candidates), n, k }) |value| a.add(value);
++        for ([_]i32{ int(limit), n, k }) |value| a.add(value);
+         a.add(head.cap);
+         try go(head.funcs[3], s, @max(32, 256 / rows), rows, &a);
+     }
+@@ -213,6 +269,10 @@ fn uploadCutoffs(a: std.mem.Allocator, d: *const cuda.Driver, s: cuda.Stream, mo
+     try device_scores.download(0, std.mem.sliceAsBytes(scores));
+     try makeCutoffs(scores, suffix, cutoffs);
+     try buf.upload(at, std.mem.sliceAsBytes(cutoffs));
++    // The sampler sees a second BF16 round after the FP32 softcap. Keep ties introduced by that round.
++    for (scores) |*value| value.* = @import("bf16_round").round32(value.*);
++    try makeCutoffs(scores, suffix, cutoffs);
++    try buf.upload(at + rank_count * 2, std.mem.sliceAsBytes(cutoffs));
+ }
+ 
+ test "lazy head cutoff retains saturation ties and handles nonmonotone softcaps" {
+diff --git a/zig/src/families/inkling2/loop_math_cuda.zig b/zig/src/families/inkling2/loop_math_cuda.zig
+index 588aa72caf..78311424f5 100644
+--- a/zig/src/families/inkling2/loop_math_cuda.zig
++++ b/zig/src/families/inkling2/loop_math_cuda.zig
+@@ -30,6 +30,7 @@ pub const Kernels = struct {
+     gate_prepare_fn: cuda.Function,
+     gate_prepared_fn: cuda.Function,
+     gate_up_fn: cuda.Function,
++    gate_up_norm: cuda.Function,
+     gate_down_tiles: ?cuda.Function = null,
+     gate_up_tiles: ?cuda.Function = null,
+     project_qkv_fn: cuda.Function,
+@@ -51,6 +52,7 @@ pub const Kernels = struct {
+             .gate_prepare_fn = try mod.function("tf_ink2_loop_gate_prepare"),
+             .gate_prepared_fn = try mod.function("tf_ink2_loop_gate_down_prepared"),
+             .gate_up_fn = try mod.function("tf_ink2_loop_gate_up"),
++            .gate_up_norm = try mod.function("tf_ink2_loop_gate_up_norm"),
+             .gate_down_tiles = if (tiled) try mod.function("tf_ink2_loop_gate_down_tiles") else null,
+             .gate_up_tiles = if (tiled) try mod.function("tf_ink2_loop_gate_up_tiles") else null,
+             .project_qkv_fn = try mod.function("tf_ink2_loop_project_qkv"),
+@@ -151,6 +153,15 @@ pub fn gate(
+     try gateUp(k, s, state_f32, message_f32, zeta_bf16, forget_bf16, gain_bf16, out_f32, rows, c);
+ }
+ 
++/// Decode controller followed by the single-source Mini RMSNorm.
++pub fn gateNorm(k: *const Kernels, s: cuda.Stream, state: u64, message: u64, down: u64, forget: u64, gain: u64, zeta: u64, norm: u64, out: u64, rows: usize, eps: f32) !void {
++    try gateDown(k, s, state, message, down, zeta, rows, rank / 2, 2304, eps);
++    var a: cuda.Args = .{};
++    for ([_]u64{ state, message, zeta, forget, gain, norm, out }) |v| a.add(v);
++    a.add(eps);
++    try go(k.gate_up_norm, s, .{ .x = @intCast(rows) }, 512, &a);
++}
++
+ /// The down half alone: `pairs` rank pairs from the first (all 32 in `gate`; fewer only for a contract control).
+ pub fn gateDown(k: *const Kernels, s: cuda.Stream, state_f32: u64, message_f32: u64, down_bf16: u64, zeta_bf16: u64, rows: usize, pairs: usize, c: usize, eps: f32) !void {
+     if (rows == 0 or c == 0 or pairs == 0 or pairs > rank / 2) return error.Inkling2LoopGateShape;
+diff --git a/zig/src/families/inkling2/loop_prompt_projections.zig b/zig/src/families/inkling2/loop_prompt_projections.zig
+index 32b0ab1816..9e04d5bf56 100644
+--- a/zig/src/families/inkling2/loop_prompt_projections.zig
++++ b/zig/src/families/inkling2/loop_prompt_projections.zig
+@@ -129,6 +129,56 @@ const DenseArgs = extern struct {
+ 
+ const RotateArgs = extern struct { x: u64, suh: u64, xh: u64, x_type: i32, m: i32, k: i32 };
+ 
++const mx_prefill = @import("loop_exl3_experts.zig");
++const MxWeights = extern struct { strips: u64, weights: u64, stride_k: i64, stride_nb: i64, k: i32, n: i32, k2: i32 };
++const MxRotate = extern struct { x: u64, suh: u64, xh: u64, m: i32, k: i32 };
++const MxProject = extern struct { xh: u64, weights: u64, svh: u64, bias: u64, out: u64, m: i32, k: i32, n: i32 };
++
++fn runMx(mx: mx_prefill.MxDense, s: cuda.Stream, w: Weight, x: u64, out: u64, rows: usize, scratch: cuda.DeviceBuffer) !void {
++    const tiles = w.k / 32 * (w.n / 16);
++    var args: cuda.Args = .{};
++    args.add(MxWeights{
++        .strips = w.trellis,
++        .weights = mx.ptr,
++        .stride_k = @intCast(w.stride_k),
++        .stride_nb = @intCast(w.stride_nb),
++        .k = @intCast(w.k),
++        .n = @intCast(w.n),
++        .k2 = @intCast(w.halves),
++    });
++    try cuda.launch.launch(mx.dequant, .{ .grid = .{ .x = @intCast((tiles + 3) / 4) }, .block = .{ .x = 128 } }, s, &args);
++
++    const tile = mx_prefill.MxDense.tile;
++    const capacity = scratch.len / (w.k + w.k / 32);
++    const chunk = @min(1024, capacity / tile * tile);
++    var row: usize = 0;
++    while (row < rows) : (row += chunk) {
++        const m = @min(chunk, rows - row);
++        args = .{};
++        args.add(MxRotate{ .x = x + row * w.k * 2, .suh = w.suh, .xh = scratch.ptr, .m = @intCast(m), .k = @intCast(w.k) });
++        try cuda.launch.launch(mx.rotate, .{
++            .grid = .{ .x = w.k / 128, .y = @intCast(m) },
++            .block = .{ .x = 32 },
++        }, s, &args);
++        args = .{};
++        args.add(MxProject{
++            .xh = scratch.ptr,
++            .weights = mx.ptr,
++            .svh = w.svh,
++            .bias = w.bias,
++            .out = out + row * w.n * 2,
++            .m = @intCast(m),
++            .k = @intCast(w.k),
++            .n = @intCast(w.n),
++        });
++        try cuda.launch.launch(mx.project, .{
++            .grid = .{ .x = @intCast((m + tile - 1) / tile), .y = w.n / 128 },
++            .block = .{ .x = 256 },
++            .shared = mx_prefill.MxDense.shared,
++        }, s, &args);
++    }
++}
++
+ pub const Dense = struct {
+     fns: [3]cuda.Function,
+ 
+@@ -162,6 +212,13 @@ pub const Dense = struct {
+         if (d.z) |partial| {
+             if (partial.len > scratch.len) scratch = partial;
+         }
++        const weight_bytes = @as(usize, w.k) * w.n / 512 * mx_prefill.MxDense.tile_bytes;
++        if (weight_bytes <= mx_prefill.MxDense.bytes and scratch.len / (w.k + w.k / 32) >= mx_prefill.MxDense.tile) {
++            if (mx_prefill.denseMxfp8(s)) |mx| {
++                try runMx(mx, s, w, x, out, rows, scratch);
++                return true;
++            }
++        }
+         const capacity = scratch.len / (w.k * 2);
+         const chunk = @min(1024, capacity / tile_rows * tile_rows);
+         if (chunk < tile_rows) return false;
+diff --git a/zig/src/families/inkling2/loop_round.zig b/zig/src/families/inkling2/loop_round.zig
+index 2bd5419078..53af54a909 100644
+--- a/zig/src/families/inkling2/loop_round.zig
++++ b/zig/src/families/inkling2/loop_round.zig
+@@ -40,7 +40,7 @@ pub const Shape = struct {
+     heads: usize,
+     taps: bool,
+     decode: bool = false,
+-    lazy: bool = false,
++    lazy_k: u8 = 0,
+ };
+ 
+ fn tileOffset(count: usize, i: usize, kind: usize) usize {
+@@ -113,11 +113,14 @@ pub fn prepare(m: *Model, s: cuda.Stream, chains: []const Chain, head0: usize, h
+     return shape;
+ }
+ 
+-/// Stage a decode graph's inputs. Sparse head rows are available only to eligible greedy draws.
+-pub fn prepareDecode(m: *Model, s: cuda.Stream, chains: []const Chain, heads: usize, taps: bool, lazy: bool) !Shape {
++/// Stage a decode graph's inputs. Sparse head rows are available only to eligible greedy or bounded top-k draws.
++pub fn prepareDecode(m: *Model, s: cuda.Stream, chains: []const Chain, heads: usize, taps: bool, lazy_k: u8) !Shape {
+     var shape = try prepare(m, s, chains, 0, heads, taps);
+     shape.decode = true;
+-    shape.lazy = lazy and m.lazy_head != null and heads <= @import("loop_lazy_head.zig").max_rows;
++    if (m.lazy_head) |head| {
++        if (heads <= @import("loop_lazy_head.zig").max_rows and (lazy_k <= 1 or head.cap <= 0x1p100))
++            shape.lazy_k = lazy_k;
++    }
+     return shape;
+ }
+ 
+@@ -184,10 +187,8 @@ pub fn executePrompt(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, image
+                 try loop_math.arRoles(&k.loop, s, m.arBlocks(blocks, partial, query, m.s.raw, 1, true, rows));
+             }
+             for (0..3) |role| {
+-                const ctl = lw.controllers[role];
+-                try loop_math.gate(&k.loop, s, m.s.raw + role * raw_stride, m.s.messages + role * raw_stride, ctl.down, ctl.forget, ctl.gain, m.s.zeta, m.s.gate_inputs, m.s.raw + role * raw_stride, rows, h, c.eps);
+-                const norms = [3]u64{ lw.attn.norms[role], lw.attn.norms[role], lw.attn.norms[role] };
+-                try ops.mix(&k.glue, s, m.mixArgs(&.{}, m.s.raw + role * raw_stride, 0, norms, m.s.normalized + role * norm_stride, 1, false, rows));
++                const state = m.s.raw + role * raw_stride;
++                try gateNorm(m, k, s, lw.controllers[role], state, m.s.messages + role * raw_stride, lw.attn.norms[role], m.s.normalized + role * norm_stride, rows);
+             }
+         } else {
+             try ops.mix(&k.glue, s, m.mixArgs(blocks, partial, query, lw.attn.norms, m.s.normalized, nq, true, rows));
+@@ -198,7 +199,7 @@ pub fn executePrompt(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, image
+         const q_width: usize = @as(usize, layer.heads.q) * layer.heads.dim;
+         const kv_width: usize = @as(usize, layer.heads.kv) * layer.heads.dim;
+         if (lw.attn.exl3) |a| {
+-            try k.projectAttention(s, a, .{ u_q, u_k, u_v }, .{ m.s.q_raw, m.s.k_raw, m.s.v_raw, m.s.gate }, rows, shape.count == 1);
++            try k.projectAttention(s, a, .{ u_q, u_k, u_v }, .{ m.s.q_raw, m.s.k_raw, m.s.v_raw, m.s.gate }, rows, !shape.decode and shape.count == 1);
+         } else {
+             try loop_math.projectQkv(&k.loop, s, u_q, u_k, u_v, lw.attn.wq, lw.attn.wk, lw.attn.wv, m.s.q_raw, m.s.k_raw, m.s.v_raw, rows, h, q_width, kv_width);
+             try ops.rowdot(&k.glue, s, u_q, lw.attn.gate, m.s.gate, rows, q_width, h, true, false);
+@@ -287,9 +288,7 @@ pub fn executePrompt(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, image
+         const mlp_blocks = m.s.blocks[0..n_blocks];
+         if (messages) {
+             try loop_math.ar(&k.loop, s, m.arBlocks(mlp_blocks, m.s.t, mlp_query, m.s.raw, 1, false, rows));
+-            const ctl = lw.controllers[3];
+-            try loop_math.gate(&k.loop, s, m.s.raw, m.s.messages + 3 * raw_stride, ctl.down, ctl.forget, ctl.gain, m.s.zeta, m.s.gate_inputs, m.s.raw, rows, h, c.eps);
+-            try ops.mix(&k.glue, s, m.mixArgs(&.{}, m.s.raw, 0, .{ lw.mlp_norm, lw.mlp_norm, lw.mlp_norm }, m.s.normalized, 1, false, rows));
++            try gateNorm(m, k, s, lw.controllers[3], m.s.raw, m.s.messages + 3 * raw_stride, lw.mlp_norm, m.s.normalized, rows);
+         } else {
+             try ops.mix(&k.glue, s, m.mixArgs(mlp_blocks, m.s.t, mlp_query, .{ lw.mlp_norm, lw.mlp_norm, lw.mlp_norm }, m.s.normalized, 1, false, rows));
+         }
+@@ -335,12 +334,19 @@ pub fn executePrompt(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, image
+     if (taps) |t| try @import("dspark_ops.zig").tap(t.function, s, m.s.hidden, t.buffer, rows, h, 3);
+     if (heads == 0) return;
+     const hidden = m.s.hidden + shape.head0 * h * 2;
+-    if (shape.lazy) return m.lazy_head.?.forward(s, hidden, m.w.unembed, heads, m.s.logits);
+-    try ops.rowdot(&k.glue, s, hidden, m.w.unembed, m.s.logits, heads, c.unpadded_vocab, h, false, false);
++    if (shape.lazy_k != 0) return m.lazy_head.?.forward(s, hidden, m.w.unembed, heads, m.s.logits, shape.lazy_k);
++    try ops.unembed(&k.glue, s, hidden, m.w.unembed, m.s.logits, heads, c.unpadded_vocab, h, shape.decode);
+     try loop_math.roundBf16(&k.loop, s, m.s.logits, m.s.logits, heads * c.unpadded_vocab);
+     try ops.softcap(&k.glue, s, m.s.logits, heads * c.unpadded_vocab, c.logit_cap);
+ }
+ 
++fn gateNorm(m: *Model, k: *Kernels, s: cuda.Stream, ctl: @import("loop_weights.zig").Controller, state: u64, message: u64, norm: u64, out: u64, rows: usize) !void {
++    const c = m.w.c.text;
++    if (rows <= 128 and c.hidden == 2304) return loop_math.gateNorm(&k.loop, s, state, message, ctl.down, ctl.forget, ctl.gain, m.s.zeta, norm, out, rows, c.eps);
++    try loop_math.gate(&k.loop, s, state, message, ctl.down, ctl.forget, ctl.gain, m.s.zeta, m.s.gate_inputs, state, rows, c.hidden, c.eps);
++    try ops.mix(&k.glue, s, m.mixArgs(&.{}, state, 0, .{ norm, norm, norm }, out, 1, false, rows));
++}
++
+ test "shared windows retain slot, row offset, rewind and tile shape" {
+     var inputs = [_]Chain{
+         .{ .slot = 3, .position = 3030, .tokens = &.{11} },
+diff --git a/zig/src/families/inkling2/ops.zig b/zig/src/families/inkling2/ops.zig
+index 42f22d9e97..a3962b01c9 100644
+--- a/zig/src/families/inkling2/ops.zig
++++ b/zig/src/families/inkling2/ops.zig
+@@ -151,9 +151,17 @@ pub fn mix(k: *const Kernels, s: cuda.Stream, m: MixArgs) !void {
+ 
+ /// out[row, j] = x[row] . w[j] over `c` (bf16 in), `j` outputs a row, bf16 or fp32 out, sigmoid when `sigmoid`.
+ pub fn rowdot(k: *const Kernels, s: cuda.Stream, x: u64, w: u64, out: u64, rows: usize, j: usize, c: usize, out_bf16: bool, sigmoid: bool) !void {
++    return rowdotWithTiles(k, s, x, w, out, rows, j, c, out_bf16, sigmoid, 32);
++}
++
++pub fn unembed(k: *const Kernels, s: cuda.Stream, x: u64, w: u64, out: u64, rows: usize, j: usize, c: usize, decode: bool) !void {
++    try rowdotWithTiles(k, s, x, w, out, rows, j, c, false, false, if (decode and k.rowdot_mma) 2 else 32);
++}
++
++fn rowdotWithTiles(k: *const Kernels, s: cuda.Stream, x: u64, w: u64, out: u64, rows: usize, j: usize, c: usize, out_bf16: bool, sigmoid: bool, tiled_from: usize) !void {
+     var a: cuda.Args = .{};
+     for ([_]u64{ x, w, out }) |v| a.add(v);
+-    if (rows >= 32 and (x | w) % 16 == 0 and c % (if (k.rowdot_mma) @as(usize, 16) else 128) == 0) {
++    if (rows >= tiled_from and (x | w) % 16 == 0 and c % (if (k.rowdot_mma) @as(usize, 16) else 128) == 0) {
+         const tiled: ?cuda.Function = if (!out_bf16)
+             k.rowdot_tiles
+         else if (rows > 128 and j >= 128)
+diff --git a/zig/tests/cuda/contract_inkling2_lazy_head.zig b/zig/tests/cuda/contract_inkling2_lazy_head.zig
+index 5a3d89b101..e0e4dc7eb5 100644
+--- a/zig/tests/cuda/contract_inkling2_lazy_head.zig
++++ b/zig/tests/cuda/contract_inkling2_lazy_head.zig
+@@ -83,7 +83,7 @@ pub const Check = struct {
+     }
+ 
+     pub fn run(self: *Check, rig: *Rig) !void {
+-        try self.head.?.forward(rig.s, self.x, self.w, self.shape.rows, self.output);
++        try self.head.?.forward(rig.s, self.x, self.w, self.shape.rows, self.output, 1);
+     }
+ 
+     pub fn count(self: *const Check) usize {
+diff --git a/zig/tests/cuda/contract_inkling2_mini_exl3.zig b/zig/tests/cuda/contract_inkling2_mini_exl3.zig
+index 47c0fd2187..026e798a26 100644
+--- a/zig/tests/cuda/contract_inkling2_mini_exl3.zig
++++ b/zig/tests/cuda/contract_inkling2_mini_exl3.zig
+@@ -82,12 +82,20 @@ pub fn run(gpu: check.Gpu) !void {
+     };
+ 
+     if (k.batch) |batch| k.main.prefill_128 = try batch.function("tf_exl3_grouped_prefill_128_2");
+-    for ([_]usize{ 1, 4, 8, 17, 512, 1025, 2048 }) |rows| {
+-        try compare(gpu, s, &k, l, caps, random, rows);
++    for ([_]usize{ 1, 4, 8, 17, 32, 64, 128, 512, 1025, 2048 }) |rows| {
++        try compare(gpu, s, &k, l, caps, random, rows, .{ .lo = 6, .hi = 8 });
+     }
++    for (&ptr_table, &half_table, &words) |*p, *h, w| {
++        @memset(p, w[2].ptr);
++        @memset(h, 8);
++    }
++    try ptrs.upload(0, std.mem.asBytes(&ptr_table));
++    try halves.upload(0, std.mem.asBytes(&half_table));
++    for ([_]usize{ 1, 4, 8, 17, 32, 64, 128 }) |rows|
++        try compare(gpu, s, &k, l, caps, random, rows, .{ .lo = 8, .hi = 8 });
+ }
+ 
+-fn compare(gpu: check.Gpu, s: cuda.Stream, k: *const ink.loop_exl3_experts.Kernels, l: ex.Layer, caps: ink.loop_exl3_experts.Caps, random: std.Random, rows: usize) !void {
++fn compare(gpu: check.Gpu, s: cuda.Stream, k: *const ink.loop_exl3_experts.Kernels, l: ex.Layer, caps: ink.loop_exl3_experts.Caps, random: std.Random, rows: usize, bits: ink.loop_exl3_experts.Bits) !void {
+     const a = gpu.gpa;
+     const inputs = try a.alloc(f16, rows * hidden);
+     defer a.free(inputs);
+@@ -113,7 +121,7 @@ fn compare(gpu: check.Gpu, s: cuda.Stream, k: *const ink.loop_exl3_experts.Kerne
+     var got = try cuda.DeviceBuffer.alloc(gpu.d, want.len);
+     defer got.free();
+     try k.main.run(s, l, x.ptr, hidden, .f16, pick.ptr, weight.ptr, rows, want.ptr, sc);
+-    try ink.loop_exl3_experts.run(k, s, l, caps, .{ .lo = 6, .hi = 8 }, x.ptr, hidden, .f16, pick.ptr, weight.ptr, rows, got.ptr, sc);
++    try ink.loop_exl3_experts.run(k, s, l, caps, bits, x.ptr, hidden, .f16, pick.ptr, weight.ptr, rows, got.ptr, sc);
+     try s.synchronize();
+     const wr = try a.alloc(f32, rows * hidden);
+     defer a.free(wr);
+@@ -121,6 +129,11 @@ fn compare(gpu: check.Gpu, s: cuda.Stream, k: *const ink.loop_exl3_experts.Kerne
+     defer a.free(gr);
+     try want.download(0, std.mem.sliceAsBytes(wr));
+     try got.download(0, std.mem.sliceAsBytes(gr));
++    if (rows <= 128) {
++        try check.sameBytes("x3ld vs tf_exl3_grouped_2", std.mem.sliceAsBytes(gr), std.mem.sliceAsBytes(wr));
++        check.pass("x3ld byte-equal rows={d}, K2={d}..{d}", .{ rows, bits.lo, bits.hi });
++        return;
++    }
+     var max_err: f32 = 0;
+     var max_out: f32 = 0;
+     for (wr, gr) |w, g| {
+diff --git a/zig/tests/cuda/inkling2_mini_d2.zig b/zig/tests/cuda/inkling2_mini_d2.zig
+new file mode 100644
+index 0000000000..c67c6fced2
+--- /dev/null
++++ b/zig/tests/cuda/inkling2_mini_d2.zig
+@@ -0,0 +1,208 @@
++//! Byte-parity checks for Mini's segment launches, fused RMSNorm and sampled head.
++const std = @import("std");
++const cuda = @import("cuda");
++const ink = @import("inkling2");
++const check = @import("check.zig");
++const bf = @import("core").contract.spec.toBf16;
++
++fn input(gpu: check.Gpu, values: anytype) !cuda.DeviceBuffer {
++    const bytes = std.mem.sliceAsBytes(values);
++    var b = try cuda.DeviceBuffer.alloc(gpu.d, bytes.len);
++    errdefer b.free();
++    try b.upload(0, bytes);
++    return b;
++}
++
++fn same(gpu: check.Gpu, what: []const u8, candidate: cuda.DeviceBuffer, reference: cuda.DeviceBuffer) !void {
++    const got = try check.download(gpu, candidate);
++    defer gpu.gpa.free(got);
++    const want = try check.download(gpu, reference);
++    defer gpu.gpa.free(want);
++    try check.sameBytes(what, got, want);
++}
++
++pub fn run(gpu: check.Gpu) !void {
++    var s = try cuda.Stream.init(gpu.d, false);
++    defer s.deinit();
++    var prng = std.Random.DefaultPrng.init(0xd2);
++    const rng = prng.random();
++    try segments(gpu, s, rng);
++    var ops = try ink.ops.Kernels.load(gpu.d);
++    defer ops.unload();
++    var lm = try ink.loop_math_cuda.Kernels.load(gpu.d);
++    defer lm.unload();
++    try gateNorm(gpu, s, &ops, &lm, rng);
++    try sampled(gpu, s, &ops, &lm);
++}
++
++fn segments(gpu: check.Gpu, s: cuda.Stream, rng: std.Random) !void {
++    const K = 512;
++    const widths = [4]usize{ 256, 128, 128, 256 };
++    const half_bits = [4]u32{ 8, 10, 12, 12 };
++    var dense = try cuda.exl3.Dense.load(gpu.d);
++    defer dense.unload();
++    dense.lin.midm = false;
++    var scale_words: [K]f16 = undefined;
++    for (&scale_words) |*x| x.* = @floatCast(0.5 + rng.float(f32));
++    var scales = try input(gpu, scale_words[0..]);
++    defer scales.free();
++    var ws: [4]cuda.exl3.Weight = undefined;
++    var trellis: [4]cuda.DeviceBuffer = undefined;
++    var loaded: usize = 0;
++    defer for (trellis[0..loaded]) |*b| b.free();
++    var xs: [3]cuda.DeviceBuffer = undefined;
++    var loaded_x: usize = 0;
++    defer for (xs[0..loaded_x]) |*b| b.free();
++    const activations = try gpu.gpa.alloc(u16, 64 * K);
++    defer gpu.gpa.free(activations);
++    for (&xs) |*b| {
++        for (activations) |*a| a.* = bf(rng.float(f32) - 0.5);
++        b.* = try input(gpu, activations);
++        loaded_x += 1;
++    }
++    for (&ws, &trellis, widths, half_bits, 0..) |*w, *t, n, k2, i| {
++        const words = try gpu.gpa.alloc(u8, K * n * k2 / 16);
++        defer gpu.gpa.free(words);
++        rng.bytes(words);
++        t.* = try input(gpu, words);
++        loaded += 1;
++        const st = cuda.exl3.strides(K, n, k2, i % 2 != 0);
++        w.* = .{ .trellis = t.ptr, .suh = scales.ptr, .svh = scales.ptr, .k = K, .n = @intCast(n), .halves = k2, .codebook = .mul1, .stride_k = st.k, .stride_nb = st.nb, .sk = 2, .wk = 4 };
++    }
++    var got = try cuda.DeviceBuffer.alloc(gpu.d, 64 * (256 + 128 + 128 + 256) * 2);
++    defer got.free();
++    var want = try cuda.DeviceBuffer.alloc(gpu.d, got.len);
++    defer want.free();
++    const x = [4]u64{ xs[0].ptr, xs[1].ptr, xs[2].ptr, xs[0].ptr };
++    var cases: usize = 0;
++    for ([_]u32{ 4, 8 }) |wk| {
++        for (&ws) |*w| {
++            w.wk = wk;
++            try dense.reserve(s, w.*);
++        }
++        try dense.reserveSegments(s, ws);
++        for ([_]usize{ 1, 8, 16, 32, 64 }) |rows| {
++            var outputs: [4]u64 = undefined;
++            var offset: usize = 0;
++            for (ws, x, widths, &outputs) |w, src, n, *dst| {
++                dst.* = got.ptr + offset;
++                try dense.decode(s, w, src, .bf16, rows, want.ptr + offset, .bf16);
++                offset += rows * n * 2;
++            }
++            try check.expect(try dense.decodeSegments(s, ws, x, outputs, rows), "x3seg dispatch", .{});
++            try s.synchronize();
++            var a = got;
++            var b = want;
++            a.len = offset;
++            b.len = offset;
++            try same(gpu, "x3seg BF16 outputs", a, b);
++            cases += 1;
++        }
++    }
++    check.pass("x3seg {d}/{d} byte-equal: K2=8/10/12, 4/8 warps, M=1/8/16/32/64", .{ cases, 10 });
++}
++
++fn gateNorm(gpu: check.Gpu, s: cuda.Stream, ops: *const ink.ops.Kernels, lm: *const ink.loop_math_cuda.Kernels, rng: std.Random) !void {
++    const H = 2304;
++    const rows = 128;
++    const eps: f32 = 1e-6;
++    const hidden = try gpu.gpa.alloc(f32, rows * H);
++    defer gpu.gpa.free(hidden);
++    for (hidden) |*v| v.* = rng.float(f32) - 0.5;
++    var state = try input(gpu, hidden);
++    defer state.free();
++    for (hidden) |*v| v.* = rng.float(f32) - 0.5;
++    var message = try input(gpu, hidden);
++    defer message.free();
++    const controller = try gpu.gpa.alloc(u16, 3 * H * 64 + H);
++    defer gpu.gpa.free(controller);
++    for (controller) |*v| v.* = bf(rng.float(f32) * 0.2 - 0.1);
++    var weights = try input(gpu, controller);
++    defer weights.free();
++    var zeta = try cuda.DeviceBuffer.alloc(gpu.d, rows * 64 * 2);
++    defer zeta.free();
++    var raw = try cuda.DeviceBuffer.alloc(gpu.d, rows * H * 4);
++    defer raw.free();
++    var want = try cuda.DeviceBuffer.alloc(gpu.d, rows * H * 2);
++    defer want.free();
++    var got = try cuda.DeviceBuffer.alloc(gpu.d, want.len);
++    defer got.free();
++    const down = weights.ptr;
++    const forget = down + H * 64 * 2;
++    const gain = forget + H * 64 * 2;
++    const norm = gain + H * 64 * 2;
++    for ([_]usize{ 1, 16, 17, 64, rows }) |r| {
++        try ink.loop_math_cuda.gate(lm, s, state.ptr, message.ptr, down, forget, gain, zeta.ptr, 0, raw.ptr, r, H, eps);
++        try ink.ops.mix(ops, s, .{ .partial = raw.ptr, .query = 0, .norm = @splat(norm), .out = want.ptr, .n_blocks = 0, .partial_bf16 = 0, .nq = 1, .rows = @intCast(r), .c = H, .eps = eps });
++        try ink.loop_math_cuda.gateNorm(lm, s, state.ptr, message.ptr, down, forget, gain, zeta.ptr, norm, got.ptr, r, eps);
++        try s.synchronize();
++        var a = got;
++        var b = want;
++        a.len = r * H * 2;
++        b.len = a.len;
++        try same(gpu, "gate up plus norm BF16 outputs", a, b);
++    }
++    check.pass("gate up plus norm 5/5 byte-equal at M=1/16/17/64/128", .{});
++}
++
++fn sampled(gpu: check.Gpu, s: cuda.Stream, ops: *const ink.ops.Kernels, lm: *const ink.loop_math_cuda.Kernels) !void {
++    const V = 8193;
++    const H = 128;
++    const rows = 4;
++    const cap: f32 = 30;
++    const weight = try gpu.gpa.alloc(u16, V * H);
++    defer gpu.gpa.free(weight);
++    @memset(weight, 0);
++    for (0..80) |i| weight[(V - 1 - 97 * i) * H] = bf(8 - @as(f32, @floatFromInt(i / 2)) * 0.125);
++    var x_words: [rows * H]u16 = @splat(0);
++    x_words[0] = bf(1);
++    x_words[H] = bf(128); // capped ties
++    x_words[3 * H] = bf(-1); // overflow at the top-k boundary
++    var x = try input(gpu, x_words[0..]);
++    defer x.free();
++    var w = try input(gpu, weight);
++    defer w.free();
++    var head = try ink.lazy_head.Head.init(gpu.gpa, gpu.d, s, w.ptr, V, H, cap);
++    defer head.deinit();
++    var sample = try cuda.Module.load(gpu.d, cuda.kernels.sample);
++    defer sample.unload();
++    const draws = try cuda.sample.Draws.resolve(sample);
++    var logits = try cuda.DeviceBuffer.alloc(gpu.d, rows * V * 4);
++    defer logits.free();
++    var dense = try cuda.DeviceBuffer.alloc(gpu.d, rows * V * 2);
++    defer dense.free();
++    var lazy = try cuda.DeviceBuffer.alloc(gpu.d, dense.len);
++    defer lazy.free();
++    var a = try cuda.DeviceBuffer.alloc(gpu.d, rows * 4);
++    defer a.free();
++    var b = try cuda.DeviceBuffer.alloc(gpu.d, rows * 4);
++    defer b.free();
++    var rule = try cuda.DeviceBuffer.alloc(gpu.d, @sizeOf(cuda.sample.Rule));
++    defer rule.free();
++    const positions = [_]i32{ 73, 0, 0, 0 };
++    var meta = try input(gpu, positions[0..]);
++    defer meta.free();
++    try ink.ops.rowdot(ops, s, x.ptr, w.ptr, logits.ptr, rows, V, H, false, false);
++    try ink.loop_math_cuda.roundBf16(lm, s, logits.ptr, logits.ptr, rows * V);
++    try ink.ops.softcap(ops, s, logits.ptr, rows * V, cap);
++    try ink.ops.tobf(ops, s, logits.ptr, rows, V, V, dense.ptr, V, 0, V);
++    for ([_]u8{ 2, 20, 64 }) |k| {
++        try head.forward(s, x.ptr, w.ptr, rows, logits.ptr, k);
++        try ink.ops.tobf(ops, s, logits.ptr, rows, V, V, lazy.ptr, V, 0, V);
++        try s.synchronize();
++        const sparse = try check.download(gpu, lazy);
++        defer gpu.gpa.free(sparse);
++        const minus_inf = [2]u8{ 0x80, 0xff };
++        try check.expect(std.mem.eql(u8, sparse[0..2], &minus_inf), "clear top-k leaves a sparse row", .{});
++        try check.expect(!std.mem.eql(u8, sparse[4 * V ..][0..2], &minus_inf), "overflowing tie restores the dense row", .{});
++        for (0..32) |seed| {
++            const r: cuda.sample.Rule = .{ .seed = seed, .inv_t = 1, .top_p = 0.95, .near = 12, .min_log = -std.math.inf(f32), .top_k = k };
++            try rule.upload(0, std.mem.asBytes(&r));
++            try draws.draw(s, dense.ptr, V, rule.ptr, meta.ptr, 0, a.ptr, rows, null, null);
++            try draws.draw(s, lazy.ptr, V, rule.ptr, meta.ptr, 0, b.ptr, rows, null, null);
++            try s.synchronize();
++            try same(gpu, "certified sampled tokens", a, b);
++        }
++    }
++    check.pass("sampled head 384/384 identical draws at T=1, top_p=0.95, top_k=2/20/64", .{});
++}
+diff --git a/zig/tests/cuda/inkling2_mini_exl3_main.zig b/zig/tests/cuda/inkling2_mini_exl3_main.zig
+index ba43bffb7d..9edbb7a081 100644
+--- a/zig/tests/cuda/inkling2_mini_exl3_main.zig
++++ b/zig/tests/cuda/inkling2_mini_exl3_main.zig
+@@ -12,6 +12,8 @@ pub fn main(init: std.process.Init) !void {
+     var ctx = try cuda.Context.init(&driver, 0);
+     defer ctx.deinit();
+     const gpu: check.Gpu = .{ .d = &driver, .ctx = &ctx, .gpa = init.gpa, .io = init.io };
++    if (args.len == 2 and std.mem.eql(u8, args[1], "inkling2-mini-d2-parity"))
++        return @import("inkling2_mini_d2.zig").run(gpu);
+     if (args.len == 2 and std.mem.eql(u8, args[1], "inkling2-mini-exl3-contract"))
+         return @import("contract_inkling2_mini_exl3.zig").run(gpu);
+     if (args.len == 2 and std.mem.eql(u8, args[1], "inkling2-loopcd-mix"))
+diff --git a/zig/tests/cuda/inkling2_mini_verify.zig b/zig/tests/cuda/inkling2_mini_verify.zig
+index 8cd45b9401..3f2d88e679 100644
+--- a/zig/tests/cuda/inkling2_mini_verify.zig
++++ b/zig/tests/cuda/inkling2_mini_verify.zig
+@@ -348,7 +348,7 @@ pub fn releaseFidelity(gpu: check.Gpu, mode: FidelityMode, model: []const u8, dr
+             });
+             if (o.model.lazy_head) |*head| {
+                 // The greedy head only defines candidate scores. Compare its winner against the dense distribution.
+-                try head.forward(o.stream, o.model.s.hidden, o.weights.unembed, width, live.ptr);
++                try head.forward(o.stream, o.model.s.hidden, o.weights.unembed, width, live.ptr, 1);
+                 try o.stream.synchronize();
+                 try live.download(0, std.mem.sliceAsBytes(other));
+                 for (0..width) |j| {
+-- 
+2.56.1
+

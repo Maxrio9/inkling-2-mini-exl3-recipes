@@ -1,0 +1,1088 @@
+From a59eebe5d17a3b05d52fa4bc8925e35f5a85a26b Mon Sep 17 00:00:00 2001
+From: Maxrio9 <70799635+Maxrio9@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 16:14:56 +0100
+Subject: [PATCH 7/7] inkling2 cuda: optional --host-embed (zero-copy RAM
+ embed), --last-loop-kv (2x KV), and c=16 drafting
+
+---
+ zig/src/cli/cli.zig                         |   2 +-
+ zig/src/cli/plan_device.zig                 |   8 ++
+ zig/src/core/engine_api.zig                 |   2 +
+ zig/src/cuda/memory.zig                     | 115 ++++++--------------
+ zig/src/cuda/memory_buffers_test.zig        | 108 ++++++++++++++++++
+ zig/src/families/inkling2/cuda_capacity.zig |  24 ++--
+ zig/src/families/inkling2/cuda_native.zig   |  25 +++--
+ zig/src/families/inkling2/loop.zig          |  72 ++++++++++--
+ zig/src/families/inkling2/loop_backend.zig  |   2 +-
+ zig/src/families/inkling2/loop_engine.zig   |  11 +-
+ zig/src/families/inkling2/loop_round.zig    |   4 +-
+ zig/src/families/inkling2/loop_weights.zig  |  27 ++++-
+ zig/src/native/cuda.zig                     |   6 +-
+ zig/src/native/cuda_mini_capacity.zig       |  35 +++++-
+ zig/src/native/cuda_options.zig             |   7 ++
+ zig/src/platform/environment.zig            |   7 +-
+ zig/src/platform/environment_test.zig       |   6 +
+ zig/src/server/cli.zig                      |   8 ++
+ zig/src/server/cli_args.zig                 |   2 +
+ zig/src/server/main.zig                     |   2 +-
+ 20 files changed, 339 insertions(+), 134 deletions(-)
+
+diff --git a/zig/src/cli/cli.zig b/zig/src/cli/cli.zig
+index 7b1427fca8..06e2b4ba5e 100644
+--- a/zig/src/cli/cli.zig
++++ b/zig/src/cli/cli.zig
+@@ -22,7 +22,7 @@ const usage =
+     \\       tensorfold plan MODEL --device-mib N --parallel 1..16 [--unified] [--free-mib F] [--drafter DIR]
+     \\            [--vision [--vision-max-images N] [--vision-image-tokens N] [--vision-image-share request|fixed]]
+     \\                [--compute-capability SM] [--driver-mib D] [--desktop-reserve-gib G] [--reserve-gib R] [--limit-gib L]
+-    \\                [--kv-cache fp8|bf16] [--no-drafts] [--context C] [--json]
++    \\                [--kv-cache fp8|bf16] [--no-drafts] [--last-loop-kv] [--host-embed] [--context C] [--json]
+     \\       tensorfold merge MODEL ADAPTER OUT
+     \\       tensorfold merge DENSE ADAPTER OUT --quantize SHIPPED
+     \\       tensorfold log [list|show ID|follow] [PATH] [--json]   (the request journal, read-only)
+diff --git a/zig/src/cli/plan_device.zig b/zig/src/cli/plan_device.zig
+index b64ddffd57..bd987238e8 100644
+--- a/zig/src/cli/plan_device.zig
++++ b/zig/src/cli/plan_device.zig
+@@ -25,6 +25,8 @@ pub const Options = struct {
+     bf16: bool = false,
+     unified: bool = false,
+     no_drafts: bool = false,
++    last_loop_kv: bool = false,
++    host_embed: bool = false,
+     drafter: ?[]const u8 = null,
+     vision: bool = false,
+     image_tokens: u32 = 4096,
+@@ -53,6 +55,10 @@ pub fn parse(args: []const []const u8) ?Options {
+             o.unified = true;
+         } else if (eql(u8, flag, "--no-drafts")) {
+             o.no_drafts = true;
++        } else if (eql(u8, flag, "--last-loop-kv")) {
++            o.last_loop_kv = true;
++        } else if (eql(u8, flag, "--host-embed")) {
++            o.host_embed = true;
+         } else if (eql(u8, flag, "--vision")) {
+             o.vision = true;
+         } else if (eql(u8, flag, "--json")) {
+@@ -183,6 +189,8 @@ pub fn run(a: Allocator, io: std.Io, out: *Writer, model: []const u8, dir: []con
+         .prompt_cache_gib = o.prompt_cache_gib,
+         .format = if (o.bf16) .bf16 else .fp8,
+         .drafts = !o.no_drafts,
++        .last_loop_kv = o.last_loop_kv,
++        .host_embed = o.host_embed,
+         .drafter = o.drafter,
+         .vision = if (o.vision) .{
+             .image_tokens = o.image_tokens,
+diff --git a/zig/src/core/engine_api.zig b/zig/src/core/engine_api.zig
+index f7f2f37d12..4eaeb4f55e 100644
+--- a/zig/src/core/engine_api.zig
++++ b/zig/src/core/engine_api.zig
+@@ -258,6 +258,8 @@ pub const Open = struct {
+     drafter_name: ?[]const u8 = null, // the supplied --drafter name, before resolving its directory
+     drafter_bits: u8 = 4,
+     loopcd_hidden: f32 = 0,
++    last_loop_kv: bool = false,
++    host_embed: bool = false,
+     rope_yarn: ?f64 = null, // --rope-yarn: YaRN over the checkpoint's trained window; families without it refuse
+     /// --record: each stream's committed rows and tapped features written under this folder, for drafter training.
+     record: ?[]const u8 = null,
+diff --git a/zig/src/cuda/memory.zig b/zig/src/cuda/memory.zig
+index 3685228a93..b591cb9abe 100644
+--- a/zig/src/cuda/memory.zig
++++ b/zig/src/cuda/memory.zig
+@@ -16,12 +16,17 @@ var driver_allocs: std.atomic.Value(u64) = .init(0); // live DeviceBuffers from
+ var counts_mutex: std.atomic.Mutex = .unlocked;
+ var allocation_limit: ?u64 = null;
+ var reserved_bytes: u64 = 0;
++var host_only_bytes: u64 = 0;
+ 
+-/// Caps DeviceBuffer plus pinned HostBuffer bytes (driver-private ones excluded); returns the previous limit.
++fn budgetBytes() u64 {
++    return device_bytes.load(.monotonic) +| (host_bytes.load(.monotonic) - host_only_bytes) +| reserved_bytes;
++}
++
++/// Caps device and budgeted pinned allocations; returns the previous limit.
+ pub fn setAllocationLimit(limit: ?u64) Error!?u64 {
+     lockCounts();
+     defer counts_mutex.unlock();
+-    const used = device_bytes.load(.monotonic) +| host_bytes.load(.monotonic) +| reserved_bytes;
++    const used = budgetBytes();
+     if (limit) |cap| if (used > cap) return error.OutOfDeviceMemory;
+     const previous = allocation_limit;
+     allocation_limit = limit;
+@@ -31,7 +36,7 @@ pub fn setAllocationLimit(limit: ?u64) Error!?u64 {
+ fn reserveAllocation(n: usize) Error!void {
+     lockCounts();
+     defer counts_mutex.unlock();
+-    const used = device_bytes.load(.monotonic) +| host_bytes.load(.monotonic) +| reserved_bytes;
++    const used = budgetBytes();
+     if (allocation_limit) |cap| if (n > cap -| used) return error.OutOfDeviceMemory;
+     reserved_bytes = std.math.add(u64, reserved_bytes, n) catch return error.OutOfDeviceMemory;
+ }
+@@ -268,14 +273,20 @@ pub const DeviceBuffer = struct {
+ pub const HostBuffer = struct {
+     d: *const Driver,
+     bytes: []align(16) u8,
++    host_only: bool = false,
+ 
+     pub fn alloc(d: *const Driver, len: usize) Error!HostBuffer {
+-        return allocFlags(d, len, abi.host_alloc_portable);
++        return allocFlags(d, len, abi.host_alloc_portable, false);
+     }
+ 
+     /// Pinned memory kernels write directly (mapped into the device's address space): no copy reads it back.
+     pub fn allocMapped(d: *const Driver, len: usize) Error!HostBuffer {
+-        return allocFlags(d, len, abi.host_alloc_portable | abi.host_alloc_devicemap);
++        return allocFlags(d, len, abi.host_alloc_portable | abi.host_alloc_devicemap, false);
++    }
++
++    /// For a discrete GPU, track pinned system RAM separately from the device allocation cap.
++    pub fn allocMappedHostOnly(d: *const Driver, len: usize) Error!HostBuffer {
++        return allocFlags(d, len, abi.host_alloc_portable | abi.host_alloc_devicemap, true);
+     }
+ 
+     /// The device address of a mapped buffer.
+@@ -285,20 +296,28 @@ pub const HostBuffer = struct {
+         return p;
+     }
+ 
+-    fn allocFlags(d: *const Driver, len: usize, flags: c_uint) Error!HostBuffer {
++    fn allocFlags(d: *const Driver, len: usize, flags: c_uint, host_only: bool) Error!HostBuffer {
+         if (len == 0) return error.Invalid;
+-        try reserveAllocation(len);
+-        errdefer finishAllocation(null, len);
++        if (!host_only) try reserveAllocation(len);
++        errdefer if (!host_only) finishAllocation(null, len);
+         var p: ?*anyopaque = null;
+         try d.check(d.api.cuMemHostAlloc(&p, len, flags), "cuMemHostAlloc");
+-        finishAllocation(&host_bytes, len);
++        if (host_only) {
++            lockCounts();
++            host_only_bytes += len;
++            recordAllocation(&host_bytes, len);
++            counts_mutex.unlock();
++        } else finishAllocation(&host_bytes, len);
+         const base: [*]align(16) u8 = @ptrCast(@alignCast(p.?));
+-        return .{ .d = d, .bytes = base[0..len] };
++        return .{ .d = d, .bytes = base[0..len], .host_only = host_only };
+     }
+ 
+     pub fn free(self: *HostBuffer) void {
+         _ = self.d.api.cuMemFreeHost(self.bytes.ptr);
+-        freed(&host_bytes, self.bytes.len);
++        lockCounts();
++        if (self.host_only) host_only_bytes -= self.bytes.len;
++        _ = host_bytes.fetchSub(self.bytes.len, .monotonic);
++        counts_mutex.unlock();
+         self.* = undefined;
+     }
+ 
+@@ -320,76 +339,6 @@ test "usage counts held bytes and the device peak" {
+     freed(&host_bytes, 24);
+ }
+ 
+-test "freeing a borrowed span leaves the driver and the counts alone" {
+-    const before = usage(false);
+-    var b: DeviceBuffer = .{ .d = undefined, .ptr = 0x1000, .len = 4096, .borrowed = true };
+-    b.free();
+-    try std.testing.expectEqual(before.device, usage(false).device);
+-}
+-
+-test "a buffer the hook owns is freed by the hook, never by the driver" {
+-    const Owner = struct {
+-        var frees: u32 = 0;
+-        fn alloc(_: *anyopaque, _: usize) ?abi.DevicePtr {
+-            return 0x2000;
+-        }
+-        fn free(_: *anyopaque, p: abi.DevicePtr) bool {
+-            frees += 1;
+-            return p == 0x2000;
+-        }
+-    };
+-    var ctx: u8 = 0;
+-    setHook(.{ .ctx = &ctx, .alloc = Owner.alloc, .free = Owner.free });
+-    defer setHook(null);
+-    var b = try DeviceBuffer.alloc(undefined, 4096);
+-    b.free();
+-    var c: DeviceBuffer = .{ .d = undefined, .ptr = 0x3000, .len = 64, .borrowed = true };
+-    c.free();
+-    try std.testing.expectEqual(@as(u32, 1), Owner.frees);
+-}
+-
+-test "the driver allocation count follows cuMemAlloc and cuMemFree, not a hook's or a borrowed span's" {
+-    const Fake = struct {
+-        var next: abi.DevicePtr = 0x10_0000;
+-        fn alloc(p: *abi.DevicePtr, len: usize) callconv(.c) abi.Result {
+-            p.* = next;
+-            next += len;
+-            return abi.success;
+-        }
+-        fn free(_: abi.DevicePtr) callconv(.c) abi.Result {
+-            return abi.success;
+-        }
+-        fn hookAlloc(_: *anyopaque, len: usize) ?abi.DevicePtr {
+-            return if (len == 4096) 0x9000 else null; // the hook serves one size, the rest go to the driver
+-        }
+-        fn hookFree(_: *anyopaque, p: abi.DevicePtr) bool {
+-            return p == 0x9000;
+-        }
+-    };
+-    var d: Driver = .{ .lib = undefined, .api = undefined };
+-    d.api.cuMemAlloc_v2 = Fake.alloc;
+-    d.api.cuMemFree_v2 = Fake.free;
+-    const before = usage(false).allocs;
+-    var a = try DeviceBuffer.alloc(&d, 1000);
+-    var b = try DeviceBuffer.alloc(&d, 2000);
+-    try std.testing.expectEqual(before + 2, usage(false).allocs);
+-    var ctx: u8 = 0;
+-    setHook(.{ .ctx = &ctx, .alloc = Fake.hookAlloc, .free = Fake.hookFree });
+-    var h = try DeviceBuffer.alloc(&d, 4096);
+-    var c = try DeviceBuffer.alloc(&d, 64);
+-    try std.testing.expectEqual(@as(abi.DevicePtr, 0x9000), h.ptr);
+-    try std.testing.expectEqual(before + 3, usage(false).allocs);
+-    h.free();
+-    c.free();
+-    setHook(null);
+-    var s: DeviceBuffer = .{ .d = &d, .ptr = a.ptr + 256, .len = 256, .borrowed = true };
+-    s.free();
+-    try std.testing.expectEqual(before + 2, usage(false).allocs);
+-    a.free();
+-    b.free();
+-    try std.testing.expectEqual(before, usage(false).allocs);
+-}
+-
+ test "peak reset preserves an allocation between its read and store" {
+     const before = usage(true);
+     held(&device_bytes, 100);
+@@ -598,3 +547,7 @@ test "Failure boundaries: a buffer keeps its allocation hook when the installed
+     try std.testing.expectEqual(@as(usize, 1), first.freed);
+     try std.testing.expectEqual(@as(usize, 0), second.freed);
+ }
++
++test {
++    _ = @import("memory_buffers_test.zig");
++}
+diff --git a/zig/src/cuda/memory_buffers_test.zig b/zig/src/cuda/memory_buffers_test.zig
+new file mode 100644
+index 0000000000..79c98a080a
+--- /dev/null
++++ b/zig/src/cuda/memory_buffers_test.zig
+@@ -0,0 +1,108 @@
++//! Device and pinned host buffer ownership and admission.
++const std = @import("std");
++const abi = @import("abi.zig");
++const Driver = @import("driver.zig").Driver;
++const memory = @import("memory.zig");
++const DeviceBuffer = memory.DeviceBuffer;
++const HostBuffer = memory.HostBuffer;
++const setHook = memory.setHook;
++const usage = memory.usage;
++const setAllocationLimit = memory.setAllocationLimit;
++
++test "freeing a borrowed span leaves the driver and the counts alone" {
++    const before = usage(false);
++    var b: DeviceBuffer = .{ .d = undefined, .ptr = 0x1000, .len = 4096, .borrowed = true };
++    b.free();
++    try std.testing.expectEqual(before.device, usage(false).device);
++}
++
++test "a buffer the hook owns is freed by the hook, never by the driver" {
++    const Owner = struct {
++        var frees: u32 = 0;
++        fn alloc(_: *anyopaque, _: usize) ?abi.DevicePtr {
++            return 0x2000;
++        }
++        fn free(_: *anyopaque, p: abi.DevicePtr) bool {
++            frees += 1;
++            return p == 0x2000;
++        }
++    };
++    var ctx: u8 = 0;
++    setHook(.{ .ctx = &ctx, .alloc = Owner.alloc, .free = Owner.free });
++    defer setHook(null);
++    var b = try DeviceBuffer.alloc(undefined, 4096);
++    b.free();
++    var c: DeviceBuffer = .{ .d = undefined, .ptr = 0x3000, .len = 64, .borrowed = true };
++    c.free();
++    try std.testing.expectEqual(@as(u32, 1), Owner.frees);
++}
++
++test "the driver allocation count follows cuMemAlloc and cuMemFree, not a hook's or a borrowed span's" {
++    const Fake = struct {
++        var next: abi.DevicePtr = 0x10_0000;
++        fn alloc(p: *abi.DevicePtr, len: usize) callconv(.c) abi.Result {
++            p.* = next;
++            next += len;
++            return abi.success;
++        }
++        fn free(_: abi.DevicePtr) callconv(.c) abi.Result {
++            return abi.success;
++        }
++        fn hookAlloc(_: *anyopaque, len: usize) ?abi.DevicePtr {
++            return if (len == 4096) 0x9000 else null; // the hook serves one size, the rest go to the driver
++        }
++        fn hookFree(_: *anyopaque, p: abi.DevicePtr) bool {
++            return p == 0x9000;
++        }
++    };
++    var d: Driver = .{ .lib = undefined, .api = undefined };
++    d.api.cuMemAlloc_v2 = Fake.alloc;
++    d.api.cuMemFree_v2 = Fake.free;
++    const before = usage(false).allocs;
++    var a = try DeviceBuffer.alloc(&d, 1000);
++    var b = try DeviceBuffer.alloc(&d, 2000);
++    try std.testing.expectEqual(before + 2, usage(false).allocs);
++    var ctx: u8 = 0;
++    setHook(.{ .ctx = &ctx, .alloc = Fake.hookAlloc, .free = Fake.hookFree });
++    var h = try DeviceBuffer.alloc(&d, 4096);
++    var c = try DeviceBuffer.alloc(&d, 64);
++    try std.testing.expectEqual(@as(abi.DevicePtr, 0x9000), h.ptr);
++    try std.testing.expectEqual(before + 3, usage(false).allocs);
++    h.free();
++    c.free();
++    setHook(null);
++    var s: DeviceBuffer = .{ .d = &d, .ptr = a.ptr + 256, .len = 256, .borrowed = true };
++    s.free();
++    try std.testing.expectEqual(before + 2, usage(false).allocs);
++    a.free();
++    b.free();
++    try std.testing.expectEqual(before, usage(false).allocs);
++}
++
++test "host-only mappings remain visible in pinned usage outside the device cap" {
++    const Fake = struct {
++        var storage: [32]u8 align(16) = undefined;
++        fn alloc(out: *?*anyopaque, _: usize, _: c_uint) callconv(.c) abi.Result {
++            out.* = &storage;
++            return abi.success;
++        }
++        fn free(_: ?*anyopaque) callconv(.c) abi.Result {
++            return abi.success;
++        }
++    };
++    var d: Driver = .{ .lib = undefined, .api = undefined };
++    d.api.cuMemHostAlloc = Fake.alloc;
++    d.api.cuMemFreeHost = Fake.free;
++    const before = usage(true);
++    const cap = before.device + before.host;
++    const previous = try setAllocationLimit(cap);
++    defer _ = setAllocationLimit(previous) catch unreachable;
++    try std.testing.expectError(error.OutOfDeviceMemory, HostBuffer.allocMapped(&d, 32));
++    var mapped = try HostBuffer.allocMappedHostOnly(&d, 32);
++    {
++        defer mapped.free();
++        try std.testing.expectEqual(before.host + 32, usage(false).host);
++        try std.testing.expectEqual(cap, (try setAllocationLimit(cap)).?);
++    }
++    try std.testing.expectEqual(before.host, usage(false).host);
++}
+diff --git a/zig/src/families/inkling2/cuda_capacity.zig b/zig/src/families/inkling2/cuda_capacity.zig
+index bdfd051310..afdfa80dc2 100644
+--- a/zig/src/families/inkling2/cuda_capacity.zig
++++ b/zig/src/families/inkling2/cuda_capacity.zig
+@@ -64,10 +64,14 @@ pub const Checkpoint = struct {
+     dense_scratch: u64,
+     vision_weights: u64 = 0,
+     vision: ?native.VisionOptions = null,
++    last_loop_kv: bool = false,
+ 
+-    pub fn scheduleGlobalVisits(ck: *const Checkpoint) u32 {
++    pub fn scheduleGlobalVisits(ck: *const Checkpoint, last_loop: bool) u32 {
++        var seen: [config.max_layers]bool = @splat(false);
+         var n: u32 = 0;
+         for (ck.schedule.visits[0..ck.schedule.n_visits]) |visit| {
++            if (last_loop and seen[visit.layer]) continue;
++            seen[visit.layer] = true;
+             if (ck.schedule.at(visit.layer).kind == .global) n += 1;
+         }
+         return n;
+@@ -81,7 +85,7 @@ pub const Checkpoint = struct {
+         var ck = try native.openCheckpoint(a, io, dir, c.exl3);
+         defer ck.close();
+         const schedule = try native.checkpointPlan(a, &ck, &c);
+-        const bytes = try weights.checkpointBytes(&ck, c.exl3);
++        const bytes = try weights.checkpointBytes(&ck, c.exl3, false);
+         var dense: DensePlan = .{};
+         if (c.exl3) {
+             var doc = try pack.readBits(a, io, dir);
+@@ -115,9 +119,18 @@ pub const Checkpoint = struct {
+             .dense_scratch = dense.bytes(),
+             .vision_weights = if (vision != null) try native.visionBytes(a, io, dir, 0, 1) else 0,
+             .vision = vision,
++            .last_loop_kv = loop.lastLoopKv(false),
+         };
+     }
+ 
++    /// Return the bytes removed from the device pool, including arena alignment.
++    pub fn placeHostEmbed(ck: *Checkpoint, host_embed: bool, unified: bool) u64 {
++        if (!host_embed or unified) return 0;
++        const bytes = weights.embedBytes(ck.text);
++        ck.target_arena -= bytes;
++        return bytes;
++    }
++
+     pub fn loopcdBytes(ck: *const Checkpoint) u64 {
+         return engine.Model.loopcdBytes(loop.promptRows(ck.exl3), ck.text.hidden);
+     }
+@@ -128,15 +141,12 @@ pub const Checkpoint = struct {
+ 
+     pub fn allocationsMode(ck: *const Checkpoint, context: u32, format: Format, paged: bool) !Components {
+         const rows_per_pass = loop.promptRows(ck.exl3);
+-        const layout = if (paged)
+-            try loop.CacheLayout.initPaged(&ck.text, &ck.schedule, context, format, rows_per_pass)
+-        else
+-            try loop.CacheLayout.init(&ck.text, &ck.schedule, context, format, rows_per_pass);
++        const layout = try loop.CacheLayout.makeWithMode(&ck.text, &ck.schedule, context, format, rows_per_pass, paged, ck.last_loop_kv);
+         const slot = engine.slotAllocs(&layout, ck.schedule.n_visits);
+         const lane = backend.laneAllocs(ck.text.unpadded_vocab);
+         const shared = backend.sharedAllocs(ck.text.unpadded_vocab);
+         const conv = layout.bytes - layout.at(0).conv_offset;
+-        const global = loop.CacheLayout.globalBytesPerToken(&ck.schedule, format);
++        const global = loop.CacheLayout.globalBytesPerToken(&ck.schedule, format, ck.last_loop_kv);
+         const global_kv = if (paged) 0 else global * std.mem.alignForward(u64, context, 64);
+         const drafted = ck.draft_arena > 0;
+         const shared_taps = if (drafted) draft.sharedTapBytes(rows_per_pass) else 0;
+diff --git a/zig/src/families/inkling2/cuda_native.zig b/zig/src/families/inkling2/cuda_native.zig
+index 1e3211ac9d..33ea431e1a 100644
+--- a/zig/src/families/inkling2/cuda_native.zig
++++ b/zig/src/families/inkling2/cuda_native.zig
+@@ -44,6 +44,8 @@ pub const Options = struct {
+     context: usize,
+     drafts: bool,
+     loopcd_hidden: f32 = 0,
++    last_loop_kv: bool = false,
++    host_embed: bool = false,
+     kv8: bool = true,
+     segments: usize = 1,
+     slide: bool = false,
+@@ -151,7 +153,7 @@ pub fn textWeightBytes(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !?u6
+     if (!c.exl3) return null;
+     var ck = try core.Checkpoint.openModelExcluding(gpa, io, dir, pack.sidecars);
+     defer ck.close();
+-    return try weights.checkpointBytes(&ck, true);
++    return try weights.checkpointBytes(&ck, true, false);
+ }
+ 
+ pub fn visionBytes(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, _: u32, _: u32) !u64 {
+@@ -260,8 +262,11 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+     var bits = if (c.exl3) try pack.readBits(gpa, io, dir) else null;
+     defer if (bits) |*b| b.deinit();
+     var moved = false;
++    const last_loop = loop.lastLoopKv(o.last_loop_kv);
++    const host_embed = loop.hostEmbed(o.host_embed);
++    const unified = host_embed and (try ctx.attribute(.integrated)) != 0;
+     const before_weights = cuda.usage(false).device;
+-    var w = try weights.load(gpa, ctx.d, &ck, &c, p, if (bits) |b| try pack.bitsMap(b.value) else null);
++    var w = try weights.load(gpa, ctx.d, &ck, &c, p, if (bits) |b| try pack.bitsMap(b.value) else null, host_embed, unified);
+     errdefer if (!moved) w.deinit();
+     if (ck.unused() != 0) return error.UnusedCheckpointTensor;
+     var stream = try cuda.Stream.init(ctx.d, true);
+@@ -278,12 +283,17 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+     var dw = if (drafter) |src| try src.load(gpa, io, ctx.d, &c, &ck, stream, w.unembed, if (lazy) |head| head.weight else null) else null;
+     errdefer if (dw) |*d| d.deinit();
+     ck.release();
+-    const target_weights = w.bytes;
++    const mapped_bytes = if (w.host_embed) |embed| embed.bytes.len else 0;
++    const shared_host_bytes = if (unified) mapped_bytes else 0;
++    if (host_embed) std.log.info("Mini CUDA host_embed enabled: {d} pinned bytes ({s} memory pool)", .{
++        mapped_bytes, if (unified) "unified" else "system",
++    });
++    const target_weights = w.bytes + shared_host_bytes;
+     const draft_weights_bytes = if (dw) |*d| d.bytes() else 0;
+     const before_state = cuda.usage(false).device;
+     const state_room = if (o.room) |room| room.read(room.ctx) orelse return error.Inkling2CacheRoom else null;
+     if (o.paging) |pg| if (state_room) |room| {
+-        const loaded_bytes = before_state - before_weights;
++        const loaded_bytes = before_state - before_weights + shared_host_bytes;
+         if (pg.ready_bytes -| loaded_bytes > room) {
+             const replan = o.replan orelse return error.Inkling2CacheRoom;
+             if (!try replan.run(replan.ctx, &o, room +| loaded_bytes)) return error.Inkling2CacheRoom;
+@@ -294,7 +304,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+     var k = try engine.Kernels.load(ctx, c.exl3);
+     errdefer if (!moved) k.deinit();
+     try k.reserveDense(stream, w.layers);
+-    var m = try engine.Model.initWithPages(gpa, ctx.d, stream, &w, o.context, if (o.kv8) .fp8 else .bf16, if (o.paging) |pg| pg.pool.pages else 0);
++    var m = try engine.Model.initWithPages(gpa, ctx.d, stream, &w, o.context, if (o.kv8) .fp8 else .bf16, if (o.paging) |pg| pg.pool.pages else 0, last_loop);
+     errdefer if (!moved) m.deinit();
+     try m.enableLoopcd(o.loopcd_hidden);
+     std.log.info("inkling2_loop: LoopCD-Hidden weight {d}", .{o.loopcd_hidden});
+@@ -326,14 +336,15 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+     if (out.vision) |*v| out.backend.vision = v;
+     try out.backend.reserve(if (o.paging) |pg| pg.pool.lanes else startup_streams);
+     if (o.paging) |pg| {
+-        const tracked = cuda.usage(false).device - before_weights;
++        const tracked = cuda.usage(false).device - before_weights + shared_host_bytes;
+         if (tracked != pg.ready_bytes) {
+             std.log.err("Mini CUDA allocation check failed: planned {d}, allocated {d} bytes", .{ pg.ready_bytes, tracked });
+             return error.Inkling2AllocationMismatch;
+         }
+     }
+     try out.backend.warm(io);
+-    const global_kv = loop.CacheLayout.globalBytesPerToken(&w.p, m.layout.format);
++    const global_kv = loop.CacheLayout.globalBytesPerToken(&w.p, m.layout.format, last_loop);
++    if (last_loop) std.log.info("Mini CUDA last_loop_kv enabled", .{});
+     std.log.info("Mini CUDA memory: target weights {d} bytes, drafter weights {d} bytes, {s} target KV {d} bytes per global token, {d} bytes allocated per stream", .{
+         target_weights, draft_weights_bytes, @tagName(m.layout.format), global_kv, out.backend.streamBytesWithDraft(),
+     });
+diff --git a/zig/src/families/inkling2/loop.zig b/zig/src/families/inkling2/loop.zig
+index 21dfbe63d5..c90655127b 100644
+--- a/zig/src/families/inkling2/loop.zig
++++ b/zig/src/families/inkling2/loop.zig
+@@ -18,6 +18,14 @@ pub fn promptRows(exl3: bool) usize {
+     return @import("sys").environment.read(usize, "TF_INKLING2_PREFILL_ROWS", modelopt_prompt_rows) catch modelopt_prompt_rows;
+ }
+ 
++pub fn lastLoopKv(flag: bool) bool {
++    return flag or (@import("sys").environment.read(bool, "TF_INKLING2_LAST_LOOP_KV", false) catch false);
++}
++
++pub fn hostEmbed(flag: bool) bool {
++    return flag or (@import("sys").environment.read(bool, "TF_INKLING2_HOST_EMBED", false) catch false);
++}
++
+ pub const CacheFormat = enum {
+     bf16,
+     fp8,
+@@ -39,7 +47,7 @@ pub const SnapshotSlot = struct {
+     global_row: u64 = 0,
+ };
+ 
+-/// A stream or a saved prompt owns the same complete layout: no visit shares KV or convolution state with another.
++/// Each visit has its own convolution state. Last-loop mode shares KV across visits to the same layer.
+ pub const CacheLayout = struct {
+     slots: [config.max_visits]SnapshotSlot,
+     n: u32,
+@@ -48,14 +56,14 @@ pub const CacheLayout = struct {
+     rows_per_pass: usize,
+ 
+     pub fn init(c: *const config.Text, p: *const plan_.Plan, context: u32, format: CacheFormat, rows_per_pass: usize) !CacheLayout {
+-        return make(c, p, context, format, rows_per_pass, false);
++        return makeWithMode(c, p, context, format, rows_per_pass, false, false);
+     }
+ 
+     pub fn initPaged(c: *const config.Text, p: *const plan_.Plan, context: u32, format: CacheFormat, rows_per_pass: usize) !CacheLayout {
+-        return make(c, p, context, format, rows_per_pass, true);
++        return makeWithMode(c, p, context, format, rows_per_pass, true, false);
+     }
+ 
+-    fn make(c: *const config.Text, p: *const plan_.Plan, context: u32, format: CacheFormat, rows_per_pass: usize, paged: bool) !CacheLayout {
++    pub fn makeWithMode(c: *const config.Text, p: *const plan_.Plan, context: u32, format: CacheFormat, rows_per_pass: usize, paged: bool, last_loop: bool) !CacheLayout {
+         if (context == 0 or context > c.max_context or p.n_visits != c.visitCount() or
+             rows_per_pass == 0 or rows_per_pass > exl3_prompt_rows) return error.BadLoopCache;
+         var out: CacheLayout = undefined;
+@@ -64,27 +72,49 @@ pub const CacheLayout = struct {
+         out.rows_per_pass = rows_per_pass;
+         out.bytes = 0;
+         var global_offset: u64 = 0;
++        const KvAlloc = struct { kv_offset: u64, kv_bytes: u64, global_offset: u64, global_row: u64 };
++        var seen: [config.max_layers]?KvAlloc = @splat(null);
+         const conv_values = 3 * (2 * @as(u64, c.local.kv * c.local.dim) + 2 * @as(u64, c.hidden));
+         for (p.visits[0..p.n_visits], 0..) |visit, i| {
+             const layer = p.layers[visit.layer];
+             const rows: u32 = @intCast(@min(rows_per_pass, context));
+             const global = paged and layer.kind == .global;
++            // The recurrence rounds each site then widens its complete state to FP32 before the FMAs.
++            const conv = try std.math.mul(u64, conv_values, 4);
++            if (last_loop) {
++                if (seen[visit.layer]) |prev| {
++                    out.slots[i] = .{
++                        .kv_offset = prev.kv_offset,
++                        .kv_bytes = prev.kv_bytes,
++                        .conv_offset = 0,
++                        .conv_bytes = conv,
++                        .global_offset = prev.global_offset,
++                        .global_row = prev.global_row,
++                    };
++                    continue;
++                }
++            }
+             const tokens = if (layer.kind == .global)
+                 (if (global) 0 else std.mem.alignForward(u32, context, 64))
+             else
+                 std.mem.alignForward(u32, c.window + rows - 1, 64);
+             const row = 2 * layer.heads.kv * format.rowBytes(layer.heads.dim);
+             const kv = try std.math.mul(u64, tokens, row);
+-            // The recurrence rounds each site then widens its complete state to FP32 before the FMAs.
+-            const conv = try std.math.mul(u64, conv_values, 4);
+-            out.slots[i] = .{
++            const alloc: KvAlloc = .{
+                 .kv_offset = out.bytes,
+                 .kv_bytes = kv,
+-                .conv_offset = 0,
+-                .conv_bytes = conv,
+                 .global_offset = global_offset,
+                 .global_row = if (global) row else 0,
+             };
++            if (last_loop) seen[visit.layer] = alloc;
++            out.slots[i] = .{
++                .kv_offset = alloc.kv_offset,
++                .kv_bytes = alloc.kv_bytes,
++                .conv_offset = 0,
++                .conv_bytes = conv,
++                .global_offset = alloc.global_offset,
++                .global_row = alloc.global_row,
++            };
+             if (global) global_offset += row;
+             out.bytes = try std.math.add(u64, out.bytes, kv);
+         }
+@@ -97,9 +127,12 @@ pub const CacheLayout = struct {
+         return out;
+     }
+ 
+-    pub fn globalBytesPerToken(p: *const plan_.Plan, format: CacheFormat) u64 {
++    pub fn globalBytesPerToken(p: *const plan_.Plan, format: CacheFormat, last_loop: bool) u64 {
++        var seen: [config.max_layers]bool = @splat(false);
+         var bytes: u64 = 0;
+         for (p.visits[0..p.n_visits]) |visit| {
++            if (last_loop and seen[visit.layer]) continue;
++            seen[visit.layer] = true;
+             const layer = p.layers[visit.layer];
+             if (layer.kind == .global) bytes += 2 * layer.heads.kv * format.rowBytes(layer.heads.dim);
+         }
+@@ -240,3 +273,22 @@ test "FP8 holds one E4M3 code per value and one FP32 scale per head row of every
+     try std.testing.expectEqual(end, fp8.at(0).conv_offset);
+     try std.testing.expectEqual(@as(u64, 64 * 16896), (try CacheLayout.init(&c.text, &p, 8769, .fp8, modelopt_prompt_rows)).bytes - fp8.bytes);
+ }
++
++test "last_loop halves global KV per token while keeping 48 pass-local conv states" {
++    const config_test = @import("config_test.zig");
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    var why: config.Why = .{};
++    const c = try config.parse(arena.allocator(), config_test.mini, &why);
++    const p = try plan_.build(&c.text, &(@as([24]plan_.Precision, @splat(.nvfp4))));
++    try std.testing.expectEqual(@as(u64, 16_896), CacheLayout.globalBytesPerToken(&p, .fp8, false));
++    try std.testing.expectEqual(@as(u64, 8_448), CacheLayout.globalBytesPerToken(&p, .fp8, true));
++    try std.testing.expectEqual(@as(u64, 32_768), CacheLayout.globalBytesPerToken(&p, .bf16, false));
++    try std.testing.expectEqual(@as(u64, 16_384), CacheLayout.globalBytesPerToken(&p, .bf16, true));
++    const per = try CacheLayout.makeWithMode(&c.text, &p, 1_048_576, .fp8, modelopt_prompt_rows, true, false);
++    const last = try CacheLayout.makeWithMode(&c.text, &p, 1_048_576, .fp8, modelopt_prompt_rows, true, true);
++    // Visits 11 and 23 share layer 11 KV and keep separate convolution states.
++    try std.testing.expectEqual(last.at(11).global_offset, last.at(23).global_offset);
++    try std.testing.expect(per.at(11).global_offset != per.at(23).global_offset);
++    try std.testing.expect(last.at(11).conv_offset != last.at(23).conv_offset);
++}
+diff --git a/zig/src/families/inkling2/loop_backend.zig b/zig/src/families/inkling2/loop_backend.zig
+index 7ddfa27097..75e1d89b01 100644
+--- a/zig/src/families/inkling2/loop_backend.zig
++++ b/zig/src/families/inkling2/loop_backend.zig
+@@ -96,7 +96,7 @@ pub const Backend = struct {
+         try g.warm(b.m, b.k, b.s, 1, false, 0);
+         const d = if (b.drafter) |*d| d else return;
+         if (d.* == .dflash2)
+-            b.shared_block_streams = try environment.read(u32, "TF_INKLING2_DFLASH2_SHARED", draft_runtime.max_batch);
++            b.shared_block_streams = try environment.read(u32, "TF_INKLING2_DFLASH2_SHARED", engine.max_slots);
+         d.enableGraphs(b.gpa);
+         b.m.taps = d.taps();
+         b.m.capture_taps = true;
+diff --git a/zig/src/families/inkling2/loop_engine.zig b/zig/src/families/inkling2/loop_engine.zig
+index 16bfde6554..23c2b5d2bc 100644
+--- a/zig/src/families/inkling2/loop_engine.zig
++++ b/zig/src/families/inkling2/loop_engine.zig
+@@ -175,15 +175,12 @@ pub const Model = struct {
+     }
+ 
+     pub fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, s: cuda.Stream, w: *const weights_.Weights, context: usize, format: loop.CacheFormat) !Model {
+-        return initWithPages(gpa, d, s, w, context, format, 0);
++        return initWithPages(gpa, d, s, w, context, format, 0, loop.lastLoopKv(false));
+     }
+ 
+-    pub fn initWithPages(gpa: std.mem.Allocator, d: *const cuda.Driver, s: cuda.Stream, w: *const weights_.Weights, context: usize, format: loop.CacheFormat, count: usize) !Model {
++    pub fn initWithPages(gpa: std.mem.Allocator, d: *const cuda.Driver, s: cuda.Stream, w: *const weights_.Weights, context: usize, format: loop.CacheFormat, count: usize, last_loop: bool) !Model {
+         const rows = loop.promptRows(w.c.exl3);
+-        const layout = if (count > 0)
+-            try loop.CacheLayout.initPaged(&w.c.text, &w.p, @intCast(context), format, rows)
+-        else
+-            try loop.CacheLayout.init(&w.c.text, &w.p, @intCast(context), format, rows);
++        const layout = try loop.CacheLayout.makeWithMode(&w.c.text, &w.p, @intCast(context), format, rows, count > 0, last_loop);
+         var m: Model = .{
+             .gpa = gpa,
+             .d = d,
+@@ -192,7 +189,7 @@ pub const Model = struct {
+             .layout = layout,
+         };
+         errdefer m.deinitBuffers();
+-        if (count > 0) m.pages = try pages.Pages.init(gpa, d, count, loop.CacheLayout.globalBytesPerToken(&w.p, format));
++        if (count > 0) m.pages = try pages.Pages.init(gpa, d, count, loop.CacheLayout.globalBytesPerToken(&w.p, format, last_loop));
+         errdefer if (m.pages) |*p| p.deinit();
+         try m.initScratch();
+         try m.addSlots(s, 1);
+diff --git a/zig/src/families/inkling2/loop_round.zig b/zig/src/families/inkling2/loop_round.zig
+index 53af54a909..1e106da30a 100644
+--- a/zig/src/families/inkling2/loop_round.zig
++++ b/zig/src/families/inkling2/loop_round.zig
+@@ -118,8 +118,8 @@ pub fn prepareDecode(m: *Model, s: cuda.Stream, chains: []const Chain, heads: us
+     var shape = try prepare(m, s, chains, 0, heads, taps);
+     shape.decode = true;
+     if (m.lazy_head) |head| {
+-        if (heads <= @import("loop_lazy_head.zig").max_rows and (lazy_k <= 1 or head.cap <= 0x1p100))
+-            shape.lazy_k = lazy_k;
++        const max_heads: usize = if (lazy_k == 1) 16 else @import("loop_lazy_head.zig").max_rows;
++        if (heads <= max_heads and (lazy_k <= 1 or head.cap <= 0x1p100)) shape.lazy_k = lazy_k;
+     }
+     return shape;
+ }
+diff --git a/zig/src/families/inkling2/loop_weights.zig b/zig/src/families/inkling2/loop_weights.zig
+index faa7a04351..423de953e8 100644
+--- a/zig/src/families/inkling2/loop_weights.zig
++++ b/zig/src/families/inkling2/loop_weights.zig
+@@ -6,6 +6,7 @@ const config = @import("config.zig");
+ const plan_ = @import("plan.zig");
+ const modelopt = @import("modelopt.zig");
+ const pack = @import("pack_weights.zig");
++const embed_name = "model.llm.embed.weight";
+ 
+ pub const Controller = struct {
+     down: u64,
+@@ -50,6 +51,7 @@ pub const Weights = struct {
+     c: config.Config,
+     p: plan_.Plan,
+     embed: u64 = 0,
++    host_embed: ?cuda.HostBuffer = null,
+     embed_norm: u64 = 0,
+     norm: u64 = 0,
+     unembed: u64 = 0,
+@@ -63,6 +65,7 @@ pub const Weights = struct {
+     bytes: usize = 0,
+ 
+     pub fn deinit(w: *Weights) void {
++        if (w.host_embed) |*embed| embed.free();
+         for (w.buffers.items) |*b| b.free();
+         w.buffers.deinit(w.gpa);
+         w.gpa.free(w.layers);
+@@ -72,7 +75,7 @@ pub const Weights = struct {
+     }
+ };
+ 
+-/// All text tensors occupy one aligned device arena; expert uploads use this same bump allocator.
++/// Device-resident text tensors share one aligned arena, including expert uploads.
+ const Loader = struct {
+     w: *Weights,
+     arena: cuda.DeviceBuffer,
+@@ -105,10 +108,11 @@ const Loader = struct {
+     }
+ };
+ 
+-pub fn checkpointBytes(ck: *const core.Checkpoint, exl3: bool) !usize {
++pub fn checkpointBytes(ck: *const core.Checkpoint, exl3: bool, host_embed: bool) !usize {
+     var total: usize = 0;
+     for (ck.files.items) |file| for (file.names.keys(), file.names.values()) |name, entry| {
+         if (!exl3 and !std.mem.startsWith(u8, name, "model.llm.")) continue;
++        if (host_embed and std.mem.eql(u8, name, embed_name)) continue;
+         const padded = std.mem.alignForward(usize, entry.end - entry.begin, 256);
+         total = try std.math.add(usize, total, padded);
+     };
+@@ -119,6 +123,10 @@ pub fn arenaBytes(checkpoint_bytes: usize) usize {
+     return @max(checkpoint_bytes, 256);
+ }
+ 
++pub fn embedBytes(c: config.Text) usize {
++    return std.mem.alignForward(usize, @as(usize, c.vocab) * c.hidden * 2, 256);
++}
++
+ fn controllers(l: *Loader, ck: *core.Checkpoint, c: *const config.Text, i: u32, rank: u32, out: *[4]Controller) !void {
+     const h: usize = c.hidden;
+     const names = [4][]const u8{ "attn", "k", "v", "mlp" };
+@@ -137,7 +145,7 @@ fn controllers(l: *Loader, ck: *core.Checkpoint, c: *const config.Text, i: u32,
+ }
+ 
+ /// Load every text tensor, including all four controller triplets and both cross-pass query matrices.
+-pub fn load(gpa: std.mem.Allocator, d: *const cuda.Driver, ck: *core.Checkpoint, c: *const config.Config, p: plan_.Plan, bits: ?std.json.ObjectMap) !Weights {
++pub fn load(gpa: std.mem.Allocator, d: *const cuda.Driver, ck: *core.Checkpoint, c: *const config.Config, p: plan_.Plan, bits: ?std.json.ObjectMap, host_embed: bool, unified: bool) !Weights {
+     if (c.text.loop == null) return error.Inkling2LoopRequired;
+     var formats: [config.max_layers]modelopt.Format = undefined;
+     for (p.layers[0..c.text.layers], 0..) |layer, k| {
+@@ -146,7 +154,7 @@ pub fn load(gpa: std.mem.Allocator, d: *const cuda.Driver, ck: *core.Checkpoint,
+             .mxfp8 => .mxfp8,
+         };
+     }
+-    const total = try checkpointBytes(ck, bits != null);
++    const total = try checkpointBytes(ck, bits != null, host_embed);
+     var arena = try cuda.DeviceBuffer.alloc(d, arenaBytes(total));
+     var w: Weights = .{ .gpa = gpa, .c = c.*, .p = p };
+     errdefer w.deinit();
+@@ -160,7 +168,16 @@ pub fn load(gpa: std.mem.Allocator, d: *const cuda.Driver, ck: *core.Checkpoint,
+     var l: Loader = .{ .w = &w, .arena = arena };
+     const sink: @import("exl3.zig").Sink = .{ .ctx = &l, .put = Loader.putExl3 };
+     const h: usize = c.text.hidden;
+-    w.embed = try l.tensor(ck, "model.llm.embed.weight", .{}, .bf16, &.{ c.text.vocab, h });
++    const embed = (try ck.expect(embed_name, .bf16, &.{ c.text.vocab, h })).bytes;
++    if (host_embed) {
++        w.host_embed = if (unified)
++            try cuda.HostBuffer.allocMapped(d, embedBytes(c.text))
++        else
++            try cuda.HostBuffer.allocMappedHostOnly(d, embedBytes(c.text));
++        const pinned = w.host_embed.?;
++        @memcpy(pinned.bytes[0..embed.len], embed);
++        w.embed = try pinned.device();
++    } else w.embed = try l.put(embed);
+     w.embed_norm = try l.tensor(ck, "model.llm.embed_norm.weight", .{}, .bf16, &.{h});
+     w.norm = try l.tensor(ck, "model.llm.norm.weight", .{}, .bf16, &.{h});
+     w.unembed = try l.tensor(ck, "model.llm.unembed.weight", .{}, .bf16, &.{ c.text.vocab, h });
+diff --git a/zig/src/native/cuda.zig b/zig/src/native/cuda.zig
+index bdda074f06..e6adb44638 100644
+--- a/zig/src/native/cuda.zig
++++ b/zig/src/native/cuda.zig
+@@ -266,8 +266,7 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: a
+     const witness = if (cuda_witness.wanted(F, o)) try cuda_witness.Witness.openOrFailed(gpa, io, o.dir, kernels) else null; // before the load
+     defer cuda_witness.release(witness);
+     const before = try pool(a, io, &g.ctx, problem) orelse return null;
+-    // a family split over hosts holds only its rank's share (GLM-5.3-Flash's TP)
+-    const weights = try family_memory.weights(F, a, io, o, problem) orelse return null;
++    const weights = try family_memory.weights(F, a, io, o, problem) orelse return null; // TP counts this rank's share
+     const held0 = cuda.usage(false).device;
+     const Probe = struct {
+         a: Allocator,
+@@ -289,7 +288,8 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: a
+     var mini_plan: mini_capacity.Startup = .{ .a = a, .io = io, .request = o, .before = before, .capability = capability, .problem = problem };
+     if (comptime F == @import("inkling2").native) if (!try mini_plan.admit(&opts)) return null;
+     if (@hasField(F.Options, "room")) opts.room = .{ .ctx = &probe, .read = Probe.read };
+-    if (try family_memory.weightRefusal(a, weights, before, held0)) |why| {
++    const offloaded = if (comptime F == @import("inkling2").native) opts.host_embed and !before.unified else false;
++    if (if (offloaded) null else try family_memory.weightRefusal(a, weights, before, held0)) |why| {
+         problem.* = why;
+         return null;
+     }
+diff --git a/zig/src/native/cuda_mini_capacity.zig b/zig/src/native/cuda_mini_capacity.zig
+index 4b2b5ae52f..6b171346f5 100644
+--- a/zig/src/native/cuda_mini_capacity.zig
++++ b/zig/src/native/cuda_mini_capacity.zig
+@@ -24,6 +24,8 @@ pub const Query = struct {
+     prompt_cache_gib: ?f64 = null,
+     cache_entries: usize = kv.most_snaps,
+     loopcd_hidden: f32 = 0,
++    last_loop_kv: bool = false,
++    host_embed: bool = false,
+ };
+ 
+ pub const Result = struct {
+@@ -96,9 +98,10 @@ fn admit(a: Allocator, ck: *const mini.capacity.Checkpoint, before: budget.Pool,
+     const room = after.room(model);
+     r.rooms.after_model = room;
+     r.rooms.extra_streams = room;
+-    const full: kv.groups.Group = .{ .kind = .full, .row = c.global_kv_per_token / ck.scheduleGlobalVisits(), .layers = ck.scheduleGlobalVisits() };
++    const global_layers = ck.scheduleGlobalVisits(ck.last_loop_kv);
++    const full: kv.groups.Group = .{ .kind = .full, .row = c.global_kv_per_token / global_layers, .layers = global_layers };
+     var layout = kv.Layout.ofRows(full, mini.native.page_tokens, stream, 0);
+-    const local_layers = ck.schedule.n_visits - full.layers;
++    const local_layers = (if (ck.last_loop_kv) ck.text.layers else ck.schedule.n_visits) - full.layers;
+     const local: kv.groups.Group = .{ .kind = .window, .row = 2 * ck.text.local.kv * q.format.rowBytes(ck.text.local.dim), .layers = local_layers };
+     layout.window = local;
+     const request: kv.Budget = .{
+@@ -188,7 +191,7 @@ pub fn modelContext(a: Allocator, io: std.Io, dir: []const u8, problem: *[]const
+ 
+ pub fn plan(a: Allocator, io: std.Io, dir: []const u8, before: budget.Pool, q: Query, problem: *[]const u8) !?Report {
+     var why: @import("inkling2").capacity.ConfigWhy = .{};
+-    const ck = mini.capacity.Checkpoint.read(a, io, dir, q.drafts, q.drafter, q.vision, q.capability, &why) catch |err| {
++    var ck = mini.capacity.Checkpoint.read(a, io, dir, q.drafts, q.drafter, q.vision, q.capability, &why) catch |err| {
+         if (err == error.OutOfMemory) return err;
+         problem.* = if (why.text().len > 0) try a.dupe(u8, why.text()) else mini.native.explain(null, err) orelse @errorName(err);
+         return null;
+@@ -198,9 +201,11 @@ pub fn plan(a: Allocator, io: std.Io, dir: []const u8, before: budget.Pool, q: Q
+         problem.* = try std.fmt.allocPrint(a, "cannot estimate checkpoint weight files ({s}); refusing CUDA admission", .{@errorName(err)});
+         return null;
+     };
++    ck.last_loop_kv = q.last_loop_kv or ck.last_loop_kv;
++    const host_savings = ck.placeHostEmbed(mini.loop.hostEmbed(q.host_embed), before.unified);
+     var selected = q;
+     selected.cache_entries = @min(kv.most_snaps, try @import("core").kv_prompts.sharingDefault(q.cache_entries));
+-    return try search(a, &ck, before, weight_check, selected);
++    return try search(a, &ck, before, weight_check - host_savings, selected);
+ }
+ 
+ /// Set the exact same plan used by `plan --device-mib` on the native model opener.
+@@ -209,6 +214,7 @@ fn runtime(a: Allocator, io: std.Io, o: api.Open, before: budget.Pool, capabilit
+         problem.* = mini.native.explain(null, error.Inkling2TooManyStreams).?;
+         return false;
+     }
++    opts.host_embed = mini.loop.hostEmbed(opts.host_embed);
+     const q: Query = .{
+         .parallel = @min(o.lanes, max_streams),
+         .parallel_fixed = o.lanes_fixed,
+@@ -220,6 +226,8 @@ fn runtime(a: Allocator, io: std.Io, o: api.Open, before: budget.Pool, capabilit
+         .vision = opts.vision,
+         .prompt_cache_gib = o.prompt_cache_gib,
+         .loopcd_hidden = opts.loopcd_hidden,
++        .last_loop_kv = opts.last_loop_kv,
++        .host_embed = opts.host_embed,
+         .cache_entries = if (o.keep) |n| @intCast(@max(n, 0)) else kv.most_snaps,
+     };
+     const r = try plan(a, io, o.dir, before, q, problem) orelse return false;
+@@ -247,7 +255,7 @@ pub const Startup = struct {
+     fn replan(ctx: *anyopaque, opts: *mini.native.Options, available: u64) anyerror!bool {
+         const s: *Startup = @ptrCast(@alignCast(ctx));
+         var limited = s.before;
+-        // The live check counted only CUDA allocations after the driver opened its context.
++        // The live check includes allocations from the device's physical pool.
+         limited.free = @min(limited.free, limited.reserve +| available);
+         return runtime(s.a, s.io, s.request, limited, s.capability, opts, s.problem);
+     }
+@@ -402,3 +410,20 @@ test "CUDA startup: Mini capacity includes guidance scratch once, only when enab
+     try std.testing.expectEqual(ck.loopcdBytes(), on.components.?.model_working - off.components.?.model_working);
+     try std.testing.expectEqual(ck.loopcdBytes(), on.tracked.?.ready - off.tracked.?.ready);
+ }
++
++test "Mini capacity: host embedding saves device bytes only on discrete GPUs" {
++    const a = std.testing.allocator;
++    const ck = try mini.capacity.testCheckpoint(a);
++    const q: Query = .{ .parallel = 1, .context = 4096, .cache_entries = 0 };
++    const gib = 1 << 30;
++    for ([_]bool{ false, true }) |unified| {
++        const pool: budget.Pool = .{ .total = 32 * gib, .free = 31 * gib, .reserve = 4 * gib, .limit = null, .unified = unified };
++        const off = (try search(a, &ck, pool, ck.checkpoint_bytes, q)).result;
++        var mapped = ck;
++        const savings = mapped.placeHostEmbed(true, unified);
++        const on = (try search(a, &mapped, pool, ck.checkpoint_bytes - savings, q)).result;
++        try std.testing.expectEqual(if (unified) @as(u64, 0) else 926_318_592, savings);
++        try std.testing.expectEqual(savings, off.components.?.target_weights - on.components.?.target_weights);
++        try std.testing.expectEqual(savings, off.tracked.?.weights_check - on.tracked.?.weights_check);
++    }
++}
+diff --git a/zig/src/native/cuda_options.zig b/zig/src/native/cuda_options.zig
+index 6dd67adf50..75cb21cf17 100644
+--- a/zig/src/native/cuda_options.zig
++++ b/zig/src/native/cuda_options.zig
+@@ -52,6 +52,13 @@ pub fn set(comptime F: type, o: api.Open, opts: *F.Options, problem: *[]const u8
+         problem.* = "--loopcd-hidden requires Inkling 2 Mini CUDA";
+         return false;
+     }
++    if (comptime @hasField(F.Options, "last_loop_kv")) {
++        opts.last_loop_kv = o.last_loop_kv;
++        opts.host_embed = o.host_embed;
++    } else if (o.last_loop_kv or o.host_embed) {
++        problem.* = if (o.last_loop_kv) "--last-loop-kv requires Inkling 2 Mini CUDA" else "--host-embed requires Inkling 2 Mini CUDA";
++        return false;
++    }
+     if (comptime @hasField(F.Options, "drafter")) opts.drafter = o.drafter;
+     if (comptime @hasField(F.Options, "drafter_bits")) opts.drafter_bits = o.drafter_bits;
+     if (comptime @hasField(F.Options, "rope_yarn")) opts.rope_yarn = o.rope_yarn;
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 89d272e62b..6f3a86a17f 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -1,7 +1,6 @@
+ //! Named environment validation before model, driver and transport work; successful values keep their old semantics.
+ const std = @import("std");
+ const sys = @import("sys.zig");
+-
+ pub const Error = error{InvalidEnvironment};
+ pub const Scope = enum { common, cuda, metal, xpu, slide, hooks, dsv41, gemma4, drama3, glm, flashnext, nemotron, minimax_m3, chat, hub };
+ pub const Kind = enum { u32, u64, size, percent, positive, device, segments, mib, bit_width, word, prompt, flag, toggle, real, positive_real, signed_real, range, path, parallel, names };
+@@ -38,12 +37,13 @@ pub const Rule = struct {
+ pub fn isReal(kind: Kind) bool {
+     return kind == .real or kind == .positive_real or kind == .signed_real;
+ }
+-
+ pub const rules = [_]Rule{
+     .{ .name = "TF_TOOL_CALL_GUARD", .scope = .common, .kind = .flag, .forms = "0 or 1 (default 0)" },
+     .{ .name = "TF_REASONING_FIELD", .scope = .common, .kind = .word, .words = &.{ "reasoning_content", "reasoning", "both" }, .forms = "reasoning_content, reasoning or both (default reasoning_content)" },
+     .{ .name = "TF_INKLING2_PREFILL_ROWS", .scope = .cuda, .kind = .size, .only = &.{ 2048, 4096 }, .forms = "2048 or 4096 rows per Mini EXL3 CUDA prompt pass (default 2048)" },
+     .{ .name = "TF_INKLING2_PFDENSE", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1 on Blackwell; tiled Mini EXL3 dense prefill)" },
++    .{ .name = "TF_INKLING2_LAST_LOOP_KV", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; share looped-layer KV across passes)" },
++    .{ .name = "TF_INKLING2_HOST_EMBED", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; map Mini's embedding from pinned host memory)" },
+     .{ .name = "TF_INKLING2_PREFILL_SLIDE", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (fused Mini EXL3 sliding prompt attention)" },
+     .{ .name = "TF_INKLING2_PREFILL_PROJECTIONS", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (1 enables paired Mini EXL3 prompt projections)" },
+     .{ .name = "TF_INKLING2_PREFILL_EXPERTS", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (1 enables 128-member Mini EXL3 prompt expert blocks)" },
+@@ -62,7 +62,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_DRAFT_FP8_HEAD", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (FP8 Mini draft head weights; default 1 for DFlash2 on Blackwell)" },
+     .{ .name = "TF_INKLING2_DFLASH2_DIR", .scope = .cuda, .kind = .path, .forms = "a local Mini DFlash2 checkpoint directory" },
+     .{ .name = "TF_INKLING2_DFLASH2_TRIM_SELECTOR", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1 stores only Mini's real tokenizer rows in both DFlash2 selector codebooks)" },
+-    .{ .name = "TF_INKLING2_DFLASH2_SHARED", .scope = .cuda, .kind = .u32, .only = &.{ 0, 2, 4 }, .forms = "0, 2 or 4 (maximum active streams for Mini DFlash2 shared pricing; default 4 on GB10, 2 elsewhere)" },
++    .{ .name = "TF_INKLING2_DFLASH2_SHARED", .scope = .cuda, .kind = .u32, .only = &.{ 0, 2, 4, 8, 16 }, .forms = "0, 2, 4, 8 or 16 (maximum active streams for Mini DFlash2 shared pricing; default 16)" },
+     .{ .name = "TENSORFOLD_DEVICE_CHECK", .scope = .common, .kind = .flag, .forms = "0 or 1 (0 skips serve's device-profile check; default 1)" },
+     .{ .name = "TENSORFOLD_VIDEO_TOKENS", .scope = .common, .kind = .u64, .forms = "a nonnegative whole video-token budget (default 16384; unsigned 64-bit count)" },
+     .{ .name = "TENSORFOLD_MAX_PDF_PAGES", .scope = .common, .kind = .positive, .forms = "a whole number from 1 to 4294967295 (capped by --vision-max-images)" },
+@@ -594,7 +594,6 @@ pub const Process = struct {
+         return sys.getenv(name);
+     }
+ };
+-
+ test {
+     _ = @import("environment_test.zig");
+     _ = @import("environment_flashnext_test.zig");
+diff --git a/zig/src/platform/environment_test.zig b/zig/src/platform/environment_test.zig
+index 2bbf2d91bc..ba05f35a76 100644
+--- a/zig/src/platform/environment_test.zig
++++ b/zig/src/platform/environment_test.zig
+@@ -77,6 +77,10 @@ const valid = [_]Case{
+     .{ .name = "TF_INKLING2_PREFILL_ROWS", .raw = "2048", .n = 2048 },
+     .{ .name = "TF_INKLING2_PFDENSE", .raw = "0", .n = 0 },
+     .{ .name = "TF_INKLING2_PFDENSE", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_LAST_LOOP_KV", .raw = "0", .n = 0 },
++    .{ .name = "TF_INKLING2_LAST_LOOP_KV", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_HOST_EMBED", .raw = "0", .n = 0 },
++    .{ .name = "TF_INKLING2_HOST_EMBED", .raw = "1", .n = 1 },
+     .{ .name = "TF_INKLING2_PREFILL_SLIDE", .raw = "1", .n = 1 },
+     .{ .name = "TF_INKLING2_PREFILL_PROJECTIONS", .raw = "1", .n = 1 },
+     .{ .name = "TF_INKLING2_PREFILL_EXPERTS", .raw = "1", .n = 1 },
+@@ -87,6 +91,8 @@ const valid = [_]Case{
+     .{ .name = "TF_INKLING2_DFLASH2_TRIM_SELECTOR", .raw = "1", .n = 1 },
+     .{ .name = "TF_INKLING2_DFLASH2_SHARED", .raw = "2", .n = 2 },
+     .{ .name = "TF_INKLING2_DFLASH2_SHARED", .raw = "4", .n = 4 },
++    .{ .name = "TF_INKLING2_DFLASH2_SHARED", .raw = "8", .n = 8 },
++    .{ .name = "TF_INKLING2_DFLASH2_SHARED", .raw = "16", .n = 16 },
+     .{ .name = "TENSORFOLD_DEVICE_CHECK", .raw = "0", .n = 0 },
+     .{ .name = "TENSORFOLD_DEVICE_CHECK", .raw = "1", .n = 1 },
+     .{ .name = "TF_CUDA_DEVICE", .raw = " 3 ", .n = 3 },
+diff --git a/zig/src/server/cli.zig b/zig/src/server/cli.zig
+index 03c3fb813d..6c25f80e8f 100644
+--- a/zig/src/server/cli.zig
++++ b/zig/src/server/cli.zig
+@@ -110,6 +110,8 @@ pub const flags = [_]Flag{
+     .{ .name = "--slide-graph", .path = true, .native = true },
+     .{ .name = "--drafter", .native = true },
+     .{ .name = "--loopcd-hidden", .native = true },
++    .{ .name = "--last-loop-kv", .kind = .store_true, .native = cuda_build },
++    .{ .name = "--host-embed", .kind = .store_true, .native = cuda_build },
+     .{ .name = "--drafter-bits", .choices = &.{ "0", "4" }, .native = true },
+     .{ .name = "--rope-yarn", .native = cuda_build },
+     .{ .name = "--record", .path = true, .native = true },
+@@ -387,6 +389,10 @@ fn apply(a: Allocator, out: *Args, name: []const u8, value: ?[]const u8, u: *Usa
+     } else if (is(name, "--decode-share")) {
+         out.decode_share = try float(u, a, name, v);
+         if (!(out.decode_share.? >= 0 and out.decode_share.? < 1)) return fail(u, a, "argument --decode-share: expected a share from 0 to under 1: '{s}'", .{v});
++    } else if (is(name, "--last-loop-kv")) {
++        out.last_loop_kv = true;
++    } else if (is(name, "--host-embed")) {
++        out.host_embed = true;
+     } else if (is(name, "--prompt-seed")) out.prompt_seed = true else if (is(name, "--cache-salt-per-key")) out.cache_salt_per_key = true else if (is(name, "--max-tokens")) out.max_tokens = try int(u, a, name, v) else if (is(name, "--temperature")) out.temperature = try float(u, a, name, v) else if (is(name, "--top-p")) out.top_p = try float(u, a, name, v) else if (is(name, "--top-k")) out.top_k = try int(u, a, name, v) else if (is(name, "--min-p")) out.min_p = try float(u, a, name, v) else if (is(name, "--instruct-sampling")) out.instruct_sampling = if (try @import("family_sampling.zig").pairsProblem(a, v)) |why| return fail(u, a, "argument {s}: {s}: '{s}'", .{ name, why, v }) else v else if (is(name, "--thinking")) out.thinking = true else if (is(name, "--no-thinking")) out.thinking = false else if (is(name, "--reasoning-effort")) out.reasoning_effort = v else if (is(name, "--thinking-budget")) out.thinking_budget = try int(u, a, name, v) else if (is(name, "--thinking-reserve")) out.thinking_reserve = try int(u, a, name, v) else if (is(name, "--loop-guard")) out.loop_guard = true else if (is(name, "--loop-guard-stop")) out.loop_guard_stop = true else if (is(name, "--tool-think-close")) out.tool_think_close = true else if (is(name, "--execution-witness")) out.execution_witness = true else if (is(name, "--drafter")) out.drafter = v else if (is(name, "--loopcd-hidden")) out.loopcd_hidden = @floatCast(try float(u, a, name, v)) else if (is(name, "--drafter-bits")) out.drafter_bits = @intCast(try int(u, a, name, v)) else if (is(name, "--record")) out.record = v else if (is(name, "--kv-cache")) out.kv_cache = v else if (is(name, "--prompt-precision")) out.prompt_precision = v else if (is(name, "--no-drafts")) out.no_drafts = true else if (is(name, "--keep-warm")) out.keep_warm = try int(u, a, name, v) else if (is(name, "--idle-unload")) out.idle_unload = try int(u, a, name, v) else if (is(name, "--compact-at")) {
+         out.compact_auto = std.mem.eql(u8, v, "auto"); // each occurrence replaces both fields, so the last one wins
+         out.compact_fraction = null;
+@@ -451,6 +457,8 @@ pub fn request(a: Allocator, dir: []const u8, model_type: []const u8, args: Args
+         .drafter_name = args.drafter_name orelse args.drafter,
+         .drafter_bits = args.drafter_bits,
+         .loopcd_hidden = args.loopcd_hidden,
++        .last_loop_kv = args.last_loop_kv,
++        .host_embed = args.host_embed,
+         .rope_yarn = args.rope_yarn,
+         .record = args.record,
+         .kv8 = std.mem.eql(u8, args.kv_cache orelse "bf16", "fp8"),
+diff --git a/zig/src/server/cli_args.zig b/zig/src/server/cli_args.zig
+index c618e2dca0..f844981080 100644
+--- a/zig/src/server/cli_args.zig
++++ b/zig/src/server/cli_args.zig
+@@ -77,6 +77,8 @@ pub const Args = struct {
+     drafter_name: ?[]const u8 = null, // retained before hub resolution for the engine's serving line
+     drafter_bits: u8 = 4,
+     loopcd_hidden: f32 = 0,
++    last_loop_kv: bool = false,
++    host_embed: bool = false,
+     rope_yarn: ?f64 = null, // YaRN with this factor over the checkpoint's trained window (Qwen3.5/3.6 on CUDA)
+     record: ?[]const u8 = null, // drafter training rows written under this folder
+     kv_cache: ?[]const u8 = null, // null uses the backend and family default
+diff --git a/zig/src/server/main.zig b/zig/src/server/main.zig
+index 99bec1c325..f7db0b5d80 100644
+--- a/zig/src/server/main.zig
++++ b/zig/src/server/main.zig
+@@ -35,7 +35,7 @@ const usage_line = "usage: tensorfold serve [-h] [--config FILE.toml] [--host HO
+     " [--thinking | --no-thinking] [--reasoning-effort {low,medium,high,xhigh}]" ++
+     " [--thinking-budget THINKING_BUDGET] [--thinking-reserve THINKING_RESERVE] [--loop-guard] [--loop-guard-stop] [--tool-think-close] [--no-drafts]" ++
+     " [--drafter DRAFTER]" ++
+-    " [--loopcd-hidden W] [--drafter-bits {0,4}] [--record RECORD] [--keep-warm SECONDS] [--idle-unload SECONDS]" ++
++    " [--loopcd-hidden W] [--last-loop-kv] [--host-embed] [--drafter-bits {0,4}] [--record RECORD] [--keep-warm SECONDS] [--idle-unload SECONDS]" ++
+     " [--silence-floor-dbfs DBFS] [--silence-seconds SECONDS]" ++
+     " [--silence-onset-s SECONDS] [--silence-onset-voiced-s SECONDS]" ++
+     " [--silence-mid-s SECONDS] [--silence-mid-min-voiced-s SECONDS] [--silence-redraws N]" ++
+-- 
+2.56.1
+
