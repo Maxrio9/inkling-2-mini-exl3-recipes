@@ -1,7 +1,7 @@
 From 3e03dc8b9dd643d703628c1e0379ddfe6c78f4d9 Mon Sep 17 00:00:00 2001
 From: Maxrio9 <70799635+Maxrio9@users.noreply.github.com>
 Date: Sat, 28 Nov 2026 14:30:09 +0100
-Subject: [PATCH 5/8] inkling2 cuda: P1 fused MXFP8 EXL3 experts, P2
+Subject: [PATCH 5/9] inkling2 cuda: P1 fused MXFP8 EXL3 experts, P2
  pfdense/BF16-MMA/FP8-attn, D1 batched DFlash2
 
 ---

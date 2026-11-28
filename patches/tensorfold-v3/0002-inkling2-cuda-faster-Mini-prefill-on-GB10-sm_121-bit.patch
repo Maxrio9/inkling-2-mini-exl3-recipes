@@ -1,7 +1,7 @@
 From e3df7f64b02ee10ceaede34c2cf50d9707f9feb7 Mon Sep 17 00:00:00 2001
 From: Maxrio9 <70799635+Maxrio9@users.noreply.github.com>
 Date: Fri, 27 Nov 2026 12:49:57 +0100
-Subject: [PATCH 2/8] inkling2 cuda: faster Mini prefill on GB10 (sm_121),
+Subject: [PATCH 2/9] inkling2 cuda: faster Mini prefill on GB10 (sm_121),
  bit-identical
 
 - Grouped EXL3 gate/up: a fixed four-bit Mini specialization (2304x1152, four

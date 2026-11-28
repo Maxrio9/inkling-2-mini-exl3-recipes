@@ -1,7 +1,7 @@
 From d883d9e69c723f1ea916a0abc93d48001c889c1f Mon Sep 17 00:00:00 2001
 From: Maxrio9 <70799635+Maxrio9@users.noreply.github.com>
 Date: Sat, 28 Nov 2026 17:57:27 +0100
-Subject: [PATCH 8/8] inkling2 cuda: default --host-embed ON for discrete GPUs,
+Subject: [PATCH 8/9] inkling2 cuda: default --host-embed ON for discrete GPUs,
  add --no-host-embed
 
 ---

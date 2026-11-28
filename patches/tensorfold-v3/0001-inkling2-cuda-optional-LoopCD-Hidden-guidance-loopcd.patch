@@ -1,7 +1,7 @@
 From 9fd64ea104864b5816350487d6ed13233b689c51 Mon Sep 17 00:00:00 2001
 From: Maxrio9 <70799635+Maxrio9@users.noreply.github.com>
 Date: Fri, 27 Nov 2026 10:25:47 +0100
-Subject: [PATCH 1/8] inkling2 cuda: optional LoopCD-Hidden guidance
+Subject: [PATCH 1/9] inkling2 cuda: optional LoopCD-Hidden guidance
  (`--loopcd-hidden W`, default off)
 
 Training-free contrastive decoding for looped transformers (arXiv 2610.02185).

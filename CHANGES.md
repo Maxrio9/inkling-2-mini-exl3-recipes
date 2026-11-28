@@ -13,7 +13,8 @@
   - 16 GB long context: `77K → 246K` KV pool.
   - 24 GB: upgraded from 2 → **4 parallel streams** with a larger KV pool (`355K` text / `276K` vision; `297K` / `217K` desktop).
   - 32 GB: upgraded from 4 → **8 parallel streams** with a `741K` KV pool (`657K` vision; `681K` / `598K` desktop).
-- **Optional LoopCD-Hidden guidance (`--loopcd-hidden W`, default OFF)** and standalone 8-patch series in `patches/tensorfold-v3/`.
+- **Standalone patch series** checked into `patches/tensorfold-v3/`.
+- **DGX Spark `--last-loop-kv` pool:** up to `10,626,048` shared KV tokens at `--parallel 16` (`8,390,656` at `--parallel 8`).
 
 ## v2 (`inkling2-mini-exl3-v2`)
 

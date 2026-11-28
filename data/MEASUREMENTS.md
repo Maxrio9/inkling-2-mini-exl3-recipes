@@ -31,9 +31,9 @@ RTX PRO 4500 Blackwell (32 GB), `3.3bpw`, FP8 KV, FP8 DFlash2, `--context 65536`
 ### Verification & parity
 
 - **8-prompt KL oracle:** 8/8 PASS, 100% top-1 agreement; max KL `1.55e-9` nats (DGX Spark), `1.01e-7` nats (RTX PRO 4500).
-- **Host-embed parity & VRAM:** 1,024/1,024 bit-identical greedy tokens across plain, drafted, LastLoop, and LoopCD modes; `−884 MiB` measured `nvidia-smi` GPU memory (`926,318,592` bytes mapped in pinned system RAM).
+- **Host-embed parity & VRAM:** 1,024/1,024 bit-identical greedy tokens across plain, drafted, and LastLoop modes; `−884 MiB` measured `nvidia-smi` GPU memory (`926,318,592` bytes mapped in pinned system RAM).
 - **Concurrent greedy parity:** `c=4` and `c=8` matched solo 1,536/1,536 tokens identically. `c=16` greedy showed a token-36 divergence from solo on both v3 and the prior build (independent of `--host-embed` and BF16 tiled unembed).
-- **LastLoop KV behavior:** Halves global KV bytes/token (`16,896 → 8,448 B/tok` FP8); plain 1-row decode and 8-row drafted verification can diverge slightly at chunk boundaries because later core loop passes overwrite earlier-pass KV slots.
+- **LastLoop KV behavior:** Halves global KV bytes/token (`16,896 → 8,448 B/tok` FP8); DGX Spark reaches `10,626,048` pool tokens at `--parallel 16` (`8,390,656` at `--parallel 8`). Plain 1-row decode and 8-row drafted verification can diverge slightly at chunk boundaries because later core loop passes overwrite earlier-pass KV slots.
 
 - **RTX 30 / 40 (`sm_89`, BF16 DFlash2, `TF_INKLING2_LAZY_HEAD=0`) planner checks:** `16gb` headless `180,480` pool (`180,224` cap), `16gb-desktop` `71,936` pool (`71,680` cap, DFlash2 ON), `16gb-long` `294,400` pool (`293,888` cap), `24gb` `c=4` `352,512` text / `273,408` vision (`294,912` / `214,528` desktop).
 

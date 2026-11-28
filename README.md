@@ -60,7 +60,7 @@ All numbers below come directly from `tensorfold-native plan` against the actual
 - **16 GB (RTX 4060 Ti 16G / 5060 Ti 16G / 5070 Ti / 4080 / 5080):** Uses `3.3bpw` (`0.5 GiB` engine reserve) with **host RAM embeddings** + **LastLoop KV** so you get real coding/agent context (**181K** headless, **76K** desktop) without giving up DFlash2 speculative decoding. Need maximum context? `./start.sh --long` reaches **246K** tokens on 16 GB.
 - **24 GB (RTX 3090 / 4090 / A5000 / L4):** Uses the higher-fidelity `4.0bpw` branch with host RAM embeddings freeing 883 MiB of VRAM, doubling default concurrency from 2 → **4 parallel streams** while still giving a **355K** shared KV pool (297K on desktop; ~75–89K average per stream at full 4-way load, or up to 353K on a single request). Adding `-- --last-loop-kv` stretches 24 GB to **707K** headless / **598K** desktop.
 - **32 GB (RTX 5090 / RTX PRO 4500):** Uses `4.0bpw` with **8 parallel streams** and a **741K** shared KV pool (681K desktop), matching v3's 8-stream batched DFlash2 sweet spot. Adding `-- --last-loop-kv` unlocks the full **1,048,576** per-request window with a **1.55M** KV pool.
-- **DGX Spark (GB10, 128 GB unified):** Runs `4.0bpw` with a **5.35M-token** shared KV pool (full **1M** context per request, enough for 5 concurrent 1M windows or massive prefix caching) at 8 default streams; pass `-- --parallel 16` for 16 concurrent streams (`5.19M` pool).
+- **DGX Spark (GB10, 128 GB unified):** Runs `4.0bpw` with a **5.35M-token** shared KV pool (full **1M** context per request, enough for 5 concurrent 1M windows or massive prefix caching) at 8 default streams; pass `-- --parallel 16` for 16 concurrent streams (`5.19M` pool), or add `-- --last-loop-kv --parallel 16` for a **10.6M-token** (`10,626,048`) shared KV pool.
 
 *(On **RTX 30 / 40 series** (`sm_86`/`sm_89`), `start.sh` automatically selects the pinned BF16 DFlash2 drafter and plain output head (`TF_INKLING2_LAZY_HEAD=0`) and replans at startup. Because omitting the lazy-head proxy offsets the larger BF16 drafter weights, planner-verified capacities are nearly identical: **16 GB** fits `180,480` headless / `71,936` desktop with DFlash2 ON (`294,400` plain `--long`); **24 GB `c=4`** fits `352,512` text / `273,408` vision headless and `294,912` / `214,528` desktop.)*
 
@@ -103,9 +103,8 @@ Bracket-verified cold prefill (prompt cache disabled):
 | Feature | Flag / Env | Default | What it does & trade-offs |
 |---|---|---|---|
 | **Host RAM embeddings** | `--host-embed` / `--no-host-embed` (`TF_INKLING2_HOST_EMBED=0\|1`) | **On** (discrete GPUs) · **Off** (unified memory) | Keeps `model.llm.embed.weight` (`883.4 MiB`) in zero-copy pinned system RAM instead of GPU VRAM. Bit-identical greedy output; ~1–3% throughput delta. Pass `-- --no-host-embed` to pin embeddings in VRAM. |
-| **LastLoop KV** | `--last-loop-kv` (`TF_INKLING2_LAST_LOOP_KV=1`) | **On** in 16 GB presets · **Off** elsewhere | Shares physical KV slots across the 3 recurrent loop passes (halving global KV: `16,896 → 8,448 B/tok` FP8) while keeping all 48 conv states pass-local. **Trade-off:** plain 1-row decode and 8-row drafted verification can diverge slightly at chunk boundaries because later loop passes overwrite earlier-pass KV; opt in on 24 GB+ if you want 2× KV capacity. |
-| **LoopCD-Hidden guidance** | `--loopcd-hidden W` | **Off** (`0`) | Experimental contrastive guidance across Inkling's recurrent hidden states with weight `W` (e.g. `0.3`). Adds small scratch overhead accounted for by the planner. |
-| **16-stream concurrency** | `--parallel 16` | 1–8 per card | Unlocks up to 16 concurrent batched-DFlash2 streams (`305–311 tok/s` aggregate on RTX PRO 4500). Note: `c=1..8` greedy is 100% solo-identical; `c=16` greedy can show minor floating-point tie-breaks relative to solo. |
+| **LastLoop KV** | `--last-loop-kv` (`TF_INKLING2_LAST_LOOP_KV=1`) | **On** in 16 GB presets · **Off** elsewhere | Shares physical KV slots across the 3 recurrent loop passes (halving global KV: `16,896 → 8,448 B/tok` FP8) while keeping all 48 conv states pass-local. Stretches 24 GB to **707K**, 32 GB to **1.55M** (full 1M cap), and DGX Spark (`c=16`) to a **10.6M-token** KV pool. **Trade-off:** can change generated text (plain 1-row decode and 8-row drafted verification can diverge slightly at chunk boundaries because later loop passes overwrite earlier-pass KV). |
+| **16-stream concurrency** | `--parallel 16` | 1–8 per card | Unlocks up to 16 concurrent batched-DFlash2 streams (`296–301 tok/s` aggregate with default host-embed, `305–311` in-VRAM on RTX PRO 4500). Note: `c=1..8` greedy is 100% solo-identical; `c=16` greedy can show minor floating-point tie-breaks relative to solo. |
 
 ---
 
@@ -157,7 +156,6 @@ Use `-Dsm=86,89,120` for multi-GPU x86_64 or `-Dsm=121` for DGX Spark. The stand
 | `--drafter DIR` | `drafter` | Explicit path to a DFlash2 bundle (default: `<model>/dflash2`). |
 | `--host-embed` / `--no-host-embed` | `host-embed` / `no-host-embed` | Zero-copy pinned host RAM embedding table (default **on** on discrete GPUs, **off** on unified memory). |
 | `--last-loop-kv` | `last-loop-kv` | Shares physical KV slots across the 3 core loop passes (2× KV capacity; default **on** in 16 GB presets). |
-| `--loopcd-hidden W` | `loopcd-hidden` | Enables experimental LoopCD-Hidden guidance with weight `W` (default `0`). |
 | `--prompt-cache-gib N` | `prompt-cache-gib` | Caps pool pages retained for prefix reuse (`0` or `TF_KV_SHARE=0` disables caching). |
 | `--vision` | `vision` | Enables multimodal image input and reserves vision encoder/row memory. |
 | `--host HOST`, `--port PORT`, `--name NAME` | `host`, `port`, `name` | Bind address, port, and OpenAI model ID. |
@@ -197,14 +195,12 @@ Direct planner check without the wrapper:
 
 Applied cleanly on top of `Maxrio9/TensorFold` `353717987a`:
 
-1. `0001` — Optional LoopCD-Hidden guidance (`--loopcd-hidden W`, default off)
-2. `0002` — Faster Mini prefill on GB10 (`sm_121`), bit-identical
-3. `0003` — Resident EXL3 expert prefill on GB10 (`sm_121`), bit-identical
-4. `0004` — Tiled loop gates and lighter expert combine for Mini prefill
-5. `0005` — P1 fused native `mxf8f6f4` MXFP8 EXL3 experts, P2 `pfdense`/BF16-MMA/FP8-attn, D1 batched DFlash2
-6. `0006` — D2 `x3seg`/`x3ld`/fused `gate_up`+RMSNorm/BF16-unembed/`B=1` fast path + P3 lazy dense-MXFP8/8-warp `cp.async` FP8 prompt attn
-7. `0007` — Optional `--host-embed` (zero-copy RAM embedding), `--last-loop-kv` (2× KV), and `c=16` concurrent drafting
-8. `0008` — Default `--host-embed` ON for discrete GPUs (auto-off on unified memory), add `--no-host-embed`
+1. `0001`–`0004` — Faster Mini prefill on GB10 (`sm_121`), resident EXL3 expert prefill, tiled loop gates and lighter expert combine
+2. `0005` — P1 fused native `mxf8f6f4` MXFP8 EXL3 experts, P2 `pfdense`/BF16-MMA/FP8-attn, D1 batched DFlash2
+3. `0006` — D2 `x3seg`/`x3ld`/fused `gate_up`+RMSNorm/BF16-unembed/`B=1` fast path + P3 lazy dense-MXFP8/8-warp `cp.async` FP8 prompt attn
+4. `0007` — Optional `--host-embed` (zero-copy RAM embedding), `--last-loop-kv` (2× KV), and `c=16` concurrent drafting
+5. `0008` — Default `--host-embed` ON for discrete GPUs (auto-off on unified memory), add `--no-host-embed`
+6. `0009` — Remove experimental `--loopcd-hidden` flag (disabled after evals found no benefit)
 
 Full historical measurements, ablations, and memory validation live in [data/MEASUREMENTS.md](data/MEASUREMENTS.md) and [data/planner/](data/planner).
 

@@ -1,7 +1,7 @@
 From 658ec454118bed4c7eb36109c34545f5b10b7665 Mon Sep 17 00:00:00 2001
 From: Maxrio9 <70799635+Maxrio9@users.noreply.github.com>
 Date: Sat, 28 Nov 2026 15:33:13 +0100
-Subject: [PATCH 6/8] inkling2 cuda: D2
+Subject: [PATCH 6/9] inkling2 cuda: D2
  x3seg/x3ld/gate-up-norm/BF16-unembed/B=1-fast-path + P3
  dense-MXFP8/8-warp-FP8-attn/coalesced-gate-up
 
