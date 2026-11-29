@@ -1,5 +1,12 @@
 # Changes
 
+## v4 development (`inkling2-mini-exl3-v4`, not yet released)
+
+- **Cross-stream batched decode** (attention, rel table, residual convs over all streams in one launch; K/V conv fused into prep): c=16 sampled decode +64–66% on RTX PRO 4500 (302 → 502 prose, 299 → 492 code tok/s) and +32–33% on DGX Spark.
+- **Prompt attention computes the relative bias in-kernel** (no 403 MB rel table at 8K) and bounds the global grid by the live chunk; **wider MXFP8 EXL3 expert tiles**; **4096-row prompt passes** on discrete Blackwell cards when they do not shorten the planned context; **last-visit prompt trim**; **radix top-16** for DFlash2 candidates. RTX PRO 4500 8K / 32K cold prefill +17.9%; DGX Spark 8K / 32K / 128K +5.1% / +6.8% / +10.3%.
+- **Opt-in:** deterministic arithmetic (`TF_INKLING2_EXL3_GM_ORDERED=1`, `TF_INKLING2_DECODE_STABLE_ARITHMETIC=1`; greedy c=16 then matches solo exactly), hot-vocabulary draft head (`TF_INKLING2_DFLASH2_HOT`), fused 2-launch decode MoE (`TF_INKLING2_EXL3_MOE_FUSED=1`), FP16-accumulator prefill experts for RTX 30/40 (`TF_INKLING2_F16ACC=1`, unmeasured on that hardware).
+- Planner capacities unchanged on every card preset. Patch series in `patches/tensorfold-v4/`; sources and licenses in NOTICE.
+
 ## v3 (`inkling2-mini-exl3-v3`)
 
 - **Blackwell MXFP8 EXL3 prefill & fused decode engine:** Single-pass zero-scratch `mxf8f6f4` EXL3 grouped experts, full-M `pfdense` + lazy 8 MiB dense MXFP8 scratch (`>=20 GiB` GPUs), BF16 tensor-core loop gates & router, 8-warp 2-stage `cp.async` FP8 KV prompt attention, batched concurrent DFlash2 (`c=1..16`), 4-segment `x3seg` Q/K/V/gate + PDL, coalesced `x3ld` decode experts, fused `gate_up + RMSNorm`, and BF16 tensor-core sampled unembed.

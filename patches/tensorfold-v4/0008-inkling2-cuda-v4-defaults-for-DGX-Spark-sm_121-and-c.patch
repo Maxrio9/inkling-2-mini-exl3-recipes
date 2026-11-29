@@ -1,0 +1,160 @@
+From 1e2e8b1382ef2e9f0659bdc7e85ca77c2ad4310d Mon Sep 17 00:00:00 2001
+From: Maxrio9 <70799635+Maxrio9@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 14:45:08 +0100
+Subject: [PATCH 8/9] inkling2 cuda: v4 defaults for DGX Spark (sm_121) and
+ capacity-neutral 4096-row prompt passes
+
+- Track 2's in-kernel relative bias and live-chunk global grid, and Track 3's wide MXFP8 expert tiles,
+  now default on for sm_121 as well as sm_120 (opt-outs unchanged). DGX Spark 4.0bpw, FP8 KV, cold
+  prefill tok/s 8K / 32K / 128K: v3 2,062 / 1,939 / 1,566 and 2,028 / 1,882 / 1,550 (before/after);
+  v4 with these paths 2,224 / 2,126 / 1,770 (+8..10% / +10..13% / +13..14%); KL vs v3 top-1 8/8,
+  max 2.0e-8.
+- 4096-row prompt passes cost ~1.8 GB of prompt working memory plus ~173 MB per stream. As T3's
+  default on 24/32 GB cards they cut the recipe contexts (24 GB c=4 353,280 -> 212,992; 32 GB c=8
+  737,280 -> 534,528). The planner now plans 2048-row passes too when the maximum context is asked
+  for (no --context or --context 0) or when 4096 does not fit, and keeps 4096 only when it neither
+  fails nor shortens that maximum. On unified memory the default is 2048: on DGX Spark 4096 rows add
+  only +0.3% / +0.9% / +1.3% prefill (8K / 32K / 128K) but shrink the shared pool 5.35M -> 5.08M.
+  RTX PRO 4500 8K / 32K prefill, v4: 2048 rows 5,434 / 5,023, 4096 rows 5,687 / 5,290 (v3 4,797 /
+  4,453). Planner sweep over all 19 recipe tiers: identical to v3.
+- Measured and left off: balanced passes (8K 5,330 vs 5,434) and fused gate prep (5,303 vs 5,434).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ zig/src/families/inkling2/kernels.zig            |  4 ++--
+ zig/src/families/inkling2/loop.zig               | 15 +++++++++++++--
+ zig/src/families/inkling2/loop_exl3_experts.zig  |  2 +-
+ zig/src/native/cuda_mini_capacity.zig            | 11 ++++++++---
+ zig/src/platform/environment.zig                 |  4 ++--
+ zig/src/platform/environment_inkling2_prompt.zig |  4 ++--
+ 6 files changed, 28 insertions(+), 12 deletions(-)
+
+diff --git a/zig/src/families/inkling2/kernels.zig b/zig/src/families/inkling2/kernels.zig
+index 66c0099dcf..983f2516d8 100644
+--- a/zig/src/families/inkling2/kernels.zig
++++ b/zig/src/families/inkling2/kernels.zig
+@@ -186,7 +186,7 @@ pub const Kernels = struct {
+         if (pipeline) {
+             const qk = try environment.read(bool, "TF_INKLING2_PROMPT_FP8_QK", false);
+             const widen = try environment.read(bool, "TF_INKLING2_PROMPT_FP8_WIDEN", false);
+-            const fused = try environment.read(bool, "TF_INKLING2_PROMPT_REL_BIAS", sm == 120);
++            const fused = try environment.read(bool, "TF_INKLING2_PROMPT_REL_BIAS", sm >= 120);
+             k.score = if (qk and widen) try PromptScore.load(pmod, slide_on, "qk_widen", false) else if (qk)
+                 try PromptScore.load(pmod, slide_on, "qk", false)
+             else if (widen)
+@@ -195,7 +195,7 @@ pub const Kernels = struct {
+                 null;
+             if (fused) try k.enableFusedPrompt(qk, widen);
+         }
+-        k.trim_prompt_grid = try environment.read(bool, "TF_INKLING2_PROMPT_GRID_TRIM", sm == 120);
++        k.trim_prompt_grid = try environment.read(bool, "TF_INKLING2_PROMPT_GRID_TRIM", sm >= 120);
+         if (try environment.read(bool, "TF_INKLING2_ATTN_FP8_PREFETCH", true)) try k.enableFp8Prefetch();
+         return k;
+     }
+diff --git a/zig/src/families/inkling2/loop.zig b/zig/src/families/inkling2/loop.zig
+index 27073b1cc6..3f27c870dc 100644
+--- a/zig/src/families/inkling2/loop.zig
++++ b/zig/src/families/inkling2/loop.zig
+@@ -23,9 +23,11 @@ pub fn promptRowsOverride(exl3: bool) ?usize {
+     return @import("sys").environment.read(?usize, "TF_INKLING2_PREFILL_ROWS", null) catch null;
+ }
+ 
+-pub fn defaultPromptRows(exl3: bool, total: u64, capability: u32) usize {
++/// 4096 rows give discrete Blackwell cards about 5% more prefill; on unified memory (DGX Spark) they add about 1% and
++/// cost pool pages, so it keeps 2048. The planner also drops back to 2048 wherever 4096 would shorten the context.
++pub fn defaultPromptRows(exl3: bool, total: u64, capability: u32, unified: bool) usize {
+     const tier24 = (24 << 30) - (512 << 20);
+-    return if (exl3 and capability >= 120 and total >= tier24) 4096 else modelopt_prompt_rows;
++    return if (exl3 and capability >= 120 and !unified and total >= tier24) 4096 else modelopt_prompt_rows;
+ }
+ 
+ pub fn chunkEnd(at: usize, next_mark: usize, reuse: []const u32, max_rows: usize, balanced: bool) usize {
+@@ -39,6 +41,15 @@ pub fn chunkEnd(at: usize, next_mark: usize, reuse: []const u32, max_rows: usize
+     return at + (remaining + passes - 1) / passes;
+ }
+ 
++test "default prompt rows widen only on discrete Blackwell cards of 24 GB class and up" {
++    const gib: u64 = 1 << 30;
++    try std.testing.expectEqual(@as(usize, 4096), defaultPromptRows(true, 32 * gib, 120, false));
++    try std.testing.expectEqual(@as(usize, 2048), defaultPromptRows(true, 16 * gib, 120, false));
++    try std.testing.expectEqual(@as(usize, 2048), defaultPromptRows(true, 128 * gib, 121, true));
++    try std.testing.expectEqual(@as(usize, 2048), defaultPromptRows(true, 24 * gib, 89, false));
++    try std.testing.expectEqual(@as(usize, 2048), defaultPromptRows(false, 32 * gib, 120, false));
++}
++
+ test "balanced prompt chunks finish exactly at the next required boundary" {
+     const boundary = 8212;
+     var at: usize = 0;
+diff --git a/zig/src/families/inkling2/loop_exl3_experts.zig b/zig/src/families/inkling2/loop_exl3_experts.zig
+index 989a9fa388..93c02dab7a 100644
+--- a/zig/src/families/inkling2/loop_exl3_experts.zig
++++ b/zig/src/families/inkling2/loop_exl3_experts.zig
+@@ -295,7 +295,7 @@ pub const Kernels = struct {
+             // Ordered (deterministic) sums have no wide variant; the wide tiles stay off in that mode.
+             const ordered = try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_GM_ORDERED", false);
+             gm = try Gm.load(batch.?, mode, false, ordered);
+-            if (!ordered and mode == .mxfp8 and try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_GM_WIDE", sm == 120))
++            if (!ordered and mode == .mxfp8 and try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_GM_WIDE", sm >= 120))
+                 gm_wide = try Gm.load(batch.?, mode, true, false);
+             const expert_scratch = if (@import("sys").environment.Process.get(.{}, "TF_INKLING2_EXL3_MXFP8_SCRATCH")) |raw_s|
+                 std.mem.eql(u8, raw_s, "1") or std.mem.eql(u8, raw_s, "true")
+diff --git a/zig/src/native/cuda_mini_capacity.zig b/zig/src/native/cuda_mini_capacity.zig
+index 07a319c8df..ddbeb20bea 100644
+--- a/zig/src/native/cuda_mini_capacity.zig
++++ b/zig/src/native/cuda_mini_capacity.zig
+@@ -208,11 +208,16 @@ pub fn plan(a: Allocator, io: std.Io, dir: []const u8, before: budget.Pool, q: Q
+     selected.cache_entries = @min(kv.most_snaps, try @import("core").kv_prompts.sharingDefault(q.cache_entries));
+     const forced_rows = mini.loop.promptRowsOverride(ck.exl3);
+     const total = @min(before.total, before.limit orelse before.total);
+-    ck.prompt_rows = forced_rows orelse mini.loop.defaultPromptRows(ck.exl3, total, q.capability);
++    ck.prompt_rows = forced_rows orelse mini.loop.defaultPromptRows(ck.exl3, total, q.capability, before.unified);
+     var report = try search(a, &ck, before, weight_check - host_savings, selected);
+-    if (forced_rows == null and ck.prompt_rows != mini.loop.modelopt_prompt_rows and report.result.paging == null) {
++    if (forced_rows == null and ck.prompt_rows != mini.loop.modelopt_prompt_rows) {
++        // Wider passes cost prompt working memory: keep them only when the request fits and, when no context is
++        // given, the narrow passes would not admit a longer one.
++        const wide = ck.prompt_rows;
+         ck.prompt_rows = mini.loop.modelopt_prompt_rows;
+-        report = try search(a, &ck, before, weight_check - host_savings, selected);
++        const narrow = try search(a, &ck, before, weight_check - host_savings, selected);
++        const longer = (q.context orelse 0) == 0 and (narrow.maximum orelse 0) > (report.maximum orelse 0);
++        if (report.result.paging == null or longer) report = narrow else ck.prompt_rows = wide;
+     }
+     report.last_loop_kv = ck.last_loop_kv;
+     report.host_embed = host_embed;
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index b0850bb16c..b5d44e8ebc 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -39,10 +39,10 @@ pub fn isReal(kind: Kind) bool {
+ pub const rules = [_]Rule{
+     .{ .name = "TF_TOOL_CALL_GUARD", .scope = .common, .kind = .flag, .forms = "0 or 1 (default 0)" },
+     .{ .name = "TF_REASONING_FIELD", .scope = .common, .kind = .word, .words = &.{ "reasoning_content", "reasoning", "both" }, .forms = "reasoning_content, reasoning or both (default reasoning_content)" },
+-    .{ .name = "TF_INKLING2_EXL3_GM_WIDE", .scope = .cuda, .kind = .toggle, .forms = "use wider Mini EXL3 MXFP8 expert tiles" },
++    .{ .name = "TF_INKLING2_EXL3_GM_WIDE", .scope = .cuda, .kind = .toggle, .forms = "use wider Mini EXL3 MXFP8 expert tiles (default on sm_120 and sm_121)" },
+     .{ .name = "TF_INKLING2_PREFILL_BALANCE", .scope = .cuda, .kind = .toggle, .forms = "balance Mini EXL3 prompt passes between cache marks" },
+     .{ .name = "TF_INKLING2_GATE_DOWN_FUSED", .scope = .cuda, .kind = .toggle, .forms = "fuse Mini prompt gate preparation and gate-down" },
+-    .{ .name = "TF_INKLING2_PREFILL_ROWS", .scope = .cuda, .kind = .size, .only = &.{ 2048, 4096, 8192 }, .forms = "2048, 4096 or 8192 rows per Mini EXL3 CUDA prompt pass" },
++    .{ .name = "TF_INKLING2_PREFILL_ROWS", .scope = .cuda, .kind = .size, .only = &.{ 2048, 4096, 8192 }, .forms = "2048, 4096 or 8192 rows per Mini EXL3 CUDA prompt pass (default 4096 on discrete Blackwell when it does not shorten the planned context, else 2048)" },
+     .{ .name = "TF_INKLING2_F16ACC", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; experimental FP16 expert accumulators)" },
+     .{ .name = "TF_INKLING2_F16ACC_STATS", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (report FP16 accumulator peaks; diagnostic)" },
+     .{ .name = "TF_INKLING2_F16ACC_64", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; fold every 64 K elements)" },
+diff --git a/zig/src/platform/environment_inkling2_prompt.zig b/zig/src/platform/environment_inkling2_prompt.zig
+index b93922e1ca..2d2ed8888c 100644
+--- a/zig/src/platform/environment_inkling2_prompt.zig
++++ b/zig/src/platform/environment_inkling2_prompt.zig
+@@ -2,9 +2,9 @@
+ const Rule = @import("environment.zig").Rule;
+ 
+ pub const rules = [_]Rule{
+-    .{ .name = "TF_INKLING2_PROMPT_REL_BIAS", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1 on sm_120; compute the relative bias inside Mini FP8 prompt attention)" },
++    .{ .name = "TF_INKLING2_PROMPT_REL_BIAS", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1 on sm_120 and sm_121; compute the relative bias inside Mini FP8 prompt attention)" },
+     .{ .name = "TF_INKLING2_REL_TABLE_TILED", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0 on sm_120; tile the Mini relative-bias table producer)" },
+-    .{ .name = "TF_INKLING2_PROMPT_GRID_TRIM", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1 on sm_120; bound the global Mini prompt grid by live chunks)" },
++    .{ .name = "TF_INKLING2_PROMPT_GRID_TRIM", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1 on sm_120 and sm_121; bound the global Mini prompt grid by live chunks)" },
+     .{ .name = "TF_INKLING2_PROMPT_FP8_QK", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; use lossy FP8 QK in Mini prompt attention)" },
+     .{ .name = "TF_INKLING2_PROMPT_FP8_WIDEN", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; use native paired BF16 widening in Mini FP8 prompt attention)" },
+ };
+-- 
+2.56.1
+

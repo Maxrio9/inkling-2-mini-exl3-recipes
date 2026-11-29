@@ -96,6 +96,24 @@ Bracket-verified cold prefill (prompt cache disabled):
 - **FP8 KV vs BF16 KV:** A 300-item paired IFBench run scored **73.00%** (FP8) vs **72.33%** (BF16) on the loose measure (+0.67 pp, 95% CI −3.67 to +5.00 — no detectable loss). Pass `-- --kv-cache bf16` if you want unquantized KV (~half the KV capacity).
 - **Host-embed parity:** **1,024/1,024** bit-identical greedy tokens against in-VRAM embeddings while freeing **884 MiB** of real `nvidia-smi` GPU memory.
 
+### v4 development branch (not yet released)
+
+The engine branch [`inkling2-mini-exl3-v4`](https://github.com/Maxrio9/TensorFold/tree/inkling2-mini-exl3-v4) adds cross-stream batched decode, fused relative bias in prompt attention, wider EXL3 expert tiles and smaller fixes on top of v3 (patch series in [`patches/tensorfold-v4/`](patches/tensorfold-v4)). `./start.sh` still installs the v3 release. Every number below is a v3 → v4 → v3 bracket on the same machine with release builds (`T=0.7, top_k=20`, thinking on, 400 tokens, 2 runs per arm; prefill cold, prompt cache off); "gain" is against the mean of the two v3 arms.
+
+| | Prose c=1 | c=4 | c=8 | c=16 | Code c=1 | c=4 | c=8 | c=16 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **RTX PRO 4500 · `3.3bpw`, v4** | **128.5** | **249.1** | **391.3** | **501.8** | **162.5** | **259.4** | **384.5** | **492.0** |
+| gain vs v3 | +11.4% | +22.2% | +49.5% | +66.4% | +8.2% | +3.2% | +41.8% | +64.4% |
+| **DGX Spark · `4.0bpw`, v4** | **53.0** | **104.4** | **152.8** | **220.0** | **63.9** | **108.7** | **161.8** | **215.8** |
+| gain vs v3 | +3.3% | +14.2% | +22.2% | +32.8% | +4.5% | +9.4% | +17.8% | +32.2% |
+
+| Cold prefill | 8K | 32K | 128K |
+|---|---:|---:|---:|
+| RTX PRO 4500 · `3.3bpw` (v3 → **v4**) | 4,851 → **5,718** (+17.9%) | 4,385 → **5,172** (+17.9%) | — |
+| DGX Spark · `4.0bpw` (v3 → **v4**) | 2,057 → **2,163** (+5.1%) | 1,938 → **2,069** (+6.8%) | 1,564 → **1,725** (+10.3%) |
+
+Planner capacities on all 15 card presets (and the RTX 30/40 BF16-drafter variants) are unchanged from v3. KL against v3 on the 8-prompt logits oracle: top-1 8/8, max 2.5e-8 (RTX PRO 4500) and 3.8e-9 (DGX Spark).
+
 ---
 
 ## Memory-Saving & Experimental Features
@@ -214,6 +232,7 @@ Upstream work used in this port:
 - Inco AI — DFlash2 design and Mini checkpoint ([blog](https://inco.ai/blog/dflash2/) · [checkpoint](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2))
 - z-lab, Jian Chen, Yesheng Liang, and Zhijian Liu — original [DFlash](https://github.com/z-lab/dflash) implementation
 - [MiaAI-Lab](https://github.com/MiaAI-Lab) — structured-output, draft storage, lazy head, router, attention prefetch, CUDA graph, prefill, and vision patches adapted for these recipes
+- v4 branch: [MiaAI-Lab](https://github.com/MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold) patches 0020/0023/0024/0027/0028/0029/0030 (Apache-2.0; 0029/0030 by [@plotarmordev](https://github.com/plotarmordev)); [knapcio](https://github.com/knapcio/Inkling-2-Mini-1x-DGX-Spark) (Zbigniew Majewski, MIT) — in-kernel relative bias, hot-vocabulary draft head and its ranked token list, sentinel experts and verify cap; [ExLlamaV3](https://github.com/turboderp-org/exllamav3) (Turboderp, MIT) — two-launch MoE and FP16-accumulator MMA ideas
 - TensorFold contributors: @francip ([#3612](https://github.com/ashhart/TensorFold/pull/3612)), @ajensenwaud ([#4124](https://github.com/ashhart/TensorFold/pull/4124), [#4127](https://github.com/ashhart/TensorFold/pull/4127), [#4128](https://github.com/ashhart/TensorFold/pull/4128), [#4746](https://github.com/ashhart/TensorFold/pull/4746), [#4841](https://github.com/ashhart/TensorFold/pull/4841)), @jschmied ([#4697](https://github.com/ashhart/TensorFold/pull/4697), [#4786](https://github.com/ashhart/TensorFold/pull/4786)), @BlivionIaG ([#4337](https://github.com/ashhart/TensorFold/pull/4337), [#4704](https://github.com/ashhart/TensorFold/pull/4704)), @grantoverton ([#4471](https://github.com/ashhart/TensorFold/pull/4471)), @cwschroeder ([#4784](https://github.com/ashhart/TensorFold/pull/4784))
 
 ---

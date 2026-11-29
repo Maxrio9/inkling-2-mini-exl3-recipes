@@ -1,0 +1,108 @@
+From 41fc516e0105d71ff714943861fc2fa8d100b77f Mon Sep 17 00:00:00 2001
+From: Maxrio9 <70799635+Maxrio9@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 14:45:18 +0100
+Subject: [PATCH 9/9] docs: credit and license the v4 sources (MiaAI-Lab,
+ knapcio, ExLlamaV3)
+
+NOTICE names the v4 sources and the hot-vocabulary id list; THIRD_PARTY_NOTICES.md gains an
+"Inkling 2 Mini v4 sources" table mapping each v4 change to its origin and license (MiaAI-Lab
+patches 0020/0023/0024/0027/0028/0029/0030, Apache-2.0, 0029/0030 by plotarmordev; knapcio's
+Inkling-2-Mini-1x-DGX-Spark @ 426bc92, MIT; ExLlamaV3 by Turboderp, MIT) and records that Frankengine
+(Apache-2.0) was studied but nothing from it is included. LICENSES/ adds knapcio's MIT text.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ...napcio-Inkling-2-Mini-1x-DGX-Spark-MIT.txt | 21 ++++++++++++++++
+ NOTICE                                        | 17 +++++++++++++
+ THIRD_PARTY_NOTICES.md                        | 25 +++++++++++++++++++
+ 3 files changed, 63 insertions(+)
+ create mode 100644 LICENSES/knapcio-Inkling-2-Mini-1x-DGX-Spark-MIT.txt
+
+diff --git a/LICENSES/knapcio-Inkling-2-Mini-1x-DGX-Spark-MIT.txt b/LICENSES/knapcio-Inkling-2-Mini-1x-DGX-Spark-MIT.txt
+new file mode 100644
+index 0000000000..272aceba2a
+--- /dev/null
++++ b/LICENSES/knapcio-Inkling-2-Mini-1x-DGX-Spark-MIT.txt
+@@ -0,0 +1,21 @@
++MIT License
++
++Copyright (c) 2026 Zbigniew Majewski
++
++Permission is hereby granted, free of charge, to any person obtaining a copy
++of this software and associated documentation files (the "Software"), to deal
++in the Software without restriction, including without limitation the rights
++to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++copies of the Software, and to permit persons to whom the Software is
++furnished to do so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++SOFTWARE.
+diff --git a/NOTICE b/NOTICE
+index 3bced6a22e..27c8377f91 100644
+--- a/NOTICE
++++ b/NOTICE
+@@ -11,3 +11,20 @@ Inkling 2 Mini structured output, OpenAI compatibility, CUDA vision, prefill and
+ Copyright 2026 MiaAI-Lab
+ https://github.com/MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold
+ Apache License, Version 2.0.
++
++Inkling 2 Mini EXL3 v4 (branch inkling2-mini-exl3-v4) adapts ideas and data from:
++
++  MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold, patches 0020, 0023, 0024, 0027, 0028, 0029 and 0030
++  https://github.com/MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold
++  Copyright 2026 MiaAI-Lab. Apache License, Version 2.0. Patches 0029 and 0030 were contributed to
++  MiaAI-Lab by plotarmordev (PRs #6 and #7). The patches target a different TensorFold layout and were
++  re-implemented here; see THIRD_PARTY_NOTICES.md, "Inkling 2 Mini v4 sources".
++
++  knapcio/Inkling-2-Mini-1x-DGX-Spark @ 426bc928f46a245212f72f2dfe776283b80307da
++  https://github.com/knapcio/Inkling-2-Mini-1x-DGX-Spark
++  Copyright (c) 2026 Zbigniew Majewski. MIT License (LICENSES/knapcio-Inkling-2-Mini-1x-DGX-Spark-MIT.txt).
++  The hot-vocabulary id list zig/src/families/inkling2/hotvocab.bin is the first 65,536 ids of its
++  overlay/inkling_draftbytes/hotvocab/inkling2-mini-hot-r2.json.
++
++  ExLlamaV3, https://github.com/turboderp-org/exllamav3 (local clone b66aafcbe0f3)
++  Copyright (c) 2025 Turboderp. MIT License (text in THIRD_PARTY_NOTICES.md).
+diff --git a/THIRD_PARTY_NOTICES.md b/THIRD_PARTY_NOTICES.md
+index f1d1cade95..6e67fd2396 100644
+--- a/THIRD_PARTY_NOTICES.md
++++ b/THIRD_PARTY_NOTICES.md
+@@ -607,3 +607,28 @@ arithmetic. `zig/kernels/cuda/inkling2/vision.cu` and `zig/src/families/inkling2
+ vision tower: `Inkling2VisionEmbeddings`, `Inkling2VisionRotaryEmbedding`, `Inkling2VisionAttention`,
+ `Inkling2VisionMLP` and `Inkling2VisionMerger`. `zig/src/families/inkling2/image.zig` follows `Inkling2ImageProcessor`
+ in `image_processing_inkling2.py` at the same commit for its 40-pixel patches and the tower's input tables.
++
++## Inkling 2 Mini v4 sources
++
++The v4 work on branch `inkling2-mini-exl3-v4` (base `497e459fb4`) ports ideas from the projects below onto this
++engine's own Inkling 2 Mini EXL3 code. None of their patches applied to this layout, so each idea was
++re-implemented; files that follow a source closely name it in their header.
++
++| v4 change | Source | License |
++|---|---|---|
++| Two-pass radix top-16 for the DFlash2 candidates (T1) | MiaAI-Lab patch 0027 | Apache-2.0 |
++| Last-visit prompt trim (T1) | MiaAI-Lab patch 0020 | Apache-2.0 |
++| Hot-vocabulary draft head and its ranked id list `hotvocab.bin` (T1, opt-in) | knapcio/Inkling-2-Mini-1x-DGX-Spark @ 426bc92 (`overlay/inkling_dfbytes`, `overlay/inkling_draftbytes/hotvocab/inkling2-mini-hot-r2.json`), Zbigniew Majewski; idea credited there to FR-Spec and SGLang EAGLE | MIT |
++| Relative bias computed inside prompt attention (T2) | knapcio/Inkling-2-Mini-1x-DGX-Spark @ 426bc92 (`overlay/inkling_attn`) | MIT |
++| FP8 QK, paired FP8 widening, live-chunk global grid (T2) | MiaAI-Lab patches 0023, 0024 | Apache-2.0 |
++| Prompt passes of 4096/8192 rows; fused prompt gate preparation (T3) | MiaAI-Lab patches 0030, 0029 (contributed by plotarmordev, PRs #6/#7) | Apache-2.0 |
++| Two-launch last-arrival fused decode MoE (T4, opt-in) | ExLlamaV3 `exl3_moe_coop_kernel.cuh`, Turboderp | MIT |
++| Decode K/V convolution fused into prep (T5) | MiaAI-Lab patch 0028 | Apache-2.0 |
++| Sentinel ("phantom") expert ids and verify-width cap (T5, opt-in) | knapcio/Inkling-2-Mini-1x-DGX-Spark @ 426bc92 (`overlay/inkling_noexp`, `overlay/inkling_vcap`) | MIT |
++| FP16-accumulator MMA with periodic FP32 folding (T6, opt-in) | ExLlamaV3 `hgemm_f16acc.cu`, `quant/exl3_gemm_inner.cuh`, Turboderp | MIT |
++
++Alexintosh/Frankengine @ bf9a5f6 (Apache-2.0) was studied for logits-free exact rejection sampling and its D-cut
++verify widths; no code or design from it is included, because the engine's verifier uses a different sampling
++coupling. The knapcio MIT license text is in `LICENSES/knapcio-Inkling-2-Mini-1x-DGX-Spark-MIT.txt`; the ExLlamaV3
++MIT attribution (Copyright (c) 2025 Turboderp) is the one given under "CUDA" above; MiaAI-Lab's Apache-2.0 work is
++covered by `LICENSE` and the MiaAI-Lab entry in `NOTICE`.
+-- 
+2.56.1
+

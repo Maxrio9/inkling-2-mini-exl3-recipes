@@ -1,0 +1,1227 @@
+From dc69efa846edb47a6f3b4873fbf11e176955238b Mon Sep 17 00:00:00 2001
+From: Maxrio9 <70799635+Maxrio9@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 13:18:37 +0100
+Subject: [PATCH 2/9] inkling2 cuda: T2 in-kernel relative bias and live-chunk
+ grid for FP8 prompt attention
+
+Track 2 of the v4 Part-2 work.
+
+- Relative bias inside the FP8 sliding and global prompt attention kernels (default ON on sm_120,
+  TF_INKLING2_PROMPT_REL_BIAS=0 opts out): each tile computes BF16(FP32 dot(r[16], proj[:, d]))
+  for its valid distances from the 16-wide per-query relative state (new prompt_score.cuh),
+  keeping the distance/extent-1024 convention, masks and the BF16 rounding point. The
+  materialised [rows, 24, 1024] BF16 rel table (403 MB at 8K) is no longer written or read for
+  prompt rows; decode keeps the table path. Table launches at 32K: 864 -> 48.
+- Global prompt-attention grid bounded by the live chunk instead of the reserved context
+  (default ON on sm_120, TF_INKLING2_PROMPT_GRID_TRIM=0 opts out).
+- Opt-in, measured and left off: lossy FP8 QK^T (TF_INKLING2_PROMPT_FP8_QK=1, +0.6% 8K /
+  +1.3% 32K, KL 1.8e-8), native paired FP8->BF16 widening (TF_INKLING2_PROMPT_FP8_WIDEN=1), and the
+  tiled rel-table producer on sm_120 (TF_INKLING2_REL_TABLE_TILED=1: faster in isolation, slower
+  served).
+
+RTX PRO 4500, 3.3bpw, FP8 KV: 8K cold prefill 5,064.7 tok/s vs 4,818.9 for the stronger v3 bracket
+arm (+5.1%), 32K +6.4%; 32K sliding + global prompt attention + rel-table kernels 1,528.9 ->
+998.2 ms (nsys). KL vs v3 top-1 8/8, max 6.9e-9. 8 warps, 0 spills.
+
+Credits: in-kernel relative-bias idea from knapcio/Inkling-2-Mini-1x-DGX-Spark @ 426bc92
+(overlay/inkling_attn, Zbigniew Majewski, MIT); FP8 tensor-core attention, raw FP8 staging,
+paired widening and grid trim ideas from MiaAI-Lab patches 0023/0024 (Apache-2.0).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ zig/build/cuda_kernels.zig                    |   2 +-
+ zig/kernels/cuda/inkling2/attention.cu        |   2 +-
+ zig/kernels/cuda/inkling2/prompt_attention.cu | 198 +++++++++---------
+ zig/kernels/cuda/inkling2/prompt_score.cuh    | 187 +++++++++++++++++
+ zig/src/families/inkling2/kernels.zig         |  95 +++++++--
+ zig/src/families/inkling2/kernels_test.zig    |  21 +-
+ zig/src/families/inkling2/loop_round.zig      |  16 +-
+ zig/src/platform/environment.zig              |   2 +-
+ .../platform/environment_inkling2_prompt.zig  |  10 +
+ zig/src/platform/environment_test.zig         |   5 +
+ zig/tests/cuda/contract_inkling2_attn.zig     |  14 ++
+ .../cuda/contract_inkling2_attn_rows.zig      |  55 ++++-
+ zig/tests/cuda/inkling2_mini_exl3_main.zig    |  14 +-
+ 13 files changed, 484 insertions(+), 137 deletions(-)
+ create mode 100644 zig/kernels/cuda/inkling2/prompt_score.cuh
+ create mode 100644 zig/src/platform/environment_inkling2_prompt.zig
+
+diff --git a/zig/build/cuda_kernels.zig b/zig/build/cuda_kernels.zig
+index 01eccffed0..d0dc1a019a 100644
+--- a/zig/build/cuda_kernels.zig
++++ b/zig/build/cuda_kernels.zig
+@@ -163,7 +163,7 @@ pub const kernels = [_]Kernel{
+     .{ .name = "idol", .flags = glue }, // ours: Idol's denoiser glue and its fp16 head-64 attention
+     .{ .name = "idol_decoder", .flags = glue }, // ours: Idol's decoders' stem, to_kv, head norms and attention
+     .{ .name = "inkling2_attn", .src = "inkling2/attention", .flags = &.{"-O3"} }, // ours: Inkling 2's relative-bias attention
+-    .{ .name = "inkling2_pattn", .src = "inkling2/prompt_attention", .flags = &.{"-O3"} }, // ours: Inkling 2's global-layer prompt attention
++    .{ .name = "inkling2_pattn", .src = "inkling2/prompt_attention", .flags = &.{"-O3"}, .arch_specific = true }, // ours: Inkling 2's global-layer prompt attention
+     .{ .name = "inkling2_ops", .src = "inkling2/ops", .flags = glue }, // ours: Inkling 2's residual mix, convs, router, SwiGLU
+     .{ .name = "inkling2_rows", .src = "inkling2/rows", .flags = glue }, // ours: Inkling 2's router row dots on prompt rows
+     .{ .name = "ricursive", .flags = glue }, // ours: Ripple's glue (embed, add-norms, output gate, FFN activation), glue.metal step for step
+diff --git a/zig/kernels/cuda/inkling2/attention.cu b/zig/kernels/cuda/inkling2/attention.cu
+index 8b163902e8..def3c48b34 100644
+--- a/zig/kernels/cuda/inkling2/attention.cu
++++ b/zig/kernels/cuda/inkling2/attention.cu
+@@ -131,7 +131,7 @@ extern "C" __global__ void tf_ink2_rel_table(const uint16_t* __restrict__ rel, c
+     }
+ }
+ 
+-#if __CUDA_ARCH__ == 1210
++#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 1200
+ extern "C" __global__ void __launch_bounds__(256) tf_ink2_rel_table_tiles(
+     const uint16_t* rel, const uint16_t* proj, uint16_t* tab, int head_rows) {
+     constexpr int Rows = 8, Dists = 256;
+diff --git a/zig/kernels/cuda/inkling2/prompt_attention.cu b/zig/kernels/cuda/inkling2/prompt_attention.cu
+index 1cc78d2775..c41784e832 100644
+--- a/zig/kernels/cuda/inkling2/prompt_attention.cu
++++ b/zig/kernels/cuda/inkling2/prompt_attention.cu
+@@ -46,6 +46,12 @@ __device__ __forceinline__ float scaled(float o, float a, float p, float b) {
+ // The half offset of a tile's 16-byte piece `c` (dims 8c..8c+7) of key `key`: pieces XOR-swizzled by key & 7.
+ __device__ __forceinline__ int piece(int key, int c) { return key * kDim + ((c ^ (key & 7)) << 3); }
+ 
++}  // namespace ink2p
++
++#include "prompt_score.cuh"
++
++namespace ink2p {
++
+ // The K/V tile load: keys kt..kt+63 of a key head into the stage's bf16 tiles, zeros outside [k_lo, k_hi] (async).
+ __device__ __forceinline__ void loadTile(uint16_t* ks, uint16_t* vs, const uint16_t* __restrict__ kc,
+                                          const uint16_t* __restrict__ vc, size_t head_base, size_t slot0, int kt,
+@@ -88,15 +94,17 @@ struct Fp8Tiles {
+         return reinterpret_cast<uint8_t*>(expanded + kTile) + (it & 1) * (2 * kRawPlane);
+     }
+ 
++    template <bool Fp8Qk, bool Fused>
+     __device__ void load(int it, const uint8_t* kc, const uint8_t* vc, size_t head_base, size_t scale_base,
+-                         size_t slot0, int kt, int lo, int hi) const {
++                         size_t slot0, int kt, int lo, int hi, const uint16_t* proj, int first) const {
+         uint8_t* kd = raw(it);
+         uint8_t* vd = kd + kRawPlane;
+         for (int e = threadIdx.x; e < kTile / 16; e += kThreads) {
+             const int key = e / (kDim / 16);
+             const bool valid = kt + key >= lo && kt + key <= hi;
+             const size_t at = valid ? head_base + (slot0 + key) * kDim + (e * 16) % kDim : head_base;
+-            tf_common::cp16z(kd + e * 16, kc + at, valid);
++            const int k_dst = Fp8Qk ? (e ^ (key & 7)) : e;
++            tf_common::cp16z(kd + k_dst * 16, kc + at, valid);
+             tf_common::cp16z(vd + e * 16, vc + at, valid);
+         }
+         const int key = threadIdx.x;
+@@ -110,10 +118,11 @@ struct Fp8Tiles {
+                 reinterpret_cast<float*>(vd + kTile)[key] = 0.0f;
+             }
+         }
++        if constexpr (Fused) RelTile::stage(RelTile::band(expanded, it), proj, first, kt);
+         tf_common::cp_commit();
+     }
+ 
+-    template <bool Value>
++    template <bool Value, bool Native>
+     __device__ void expand(int it) const {
+         const uint8_t* src = raw(it) + (Value ? kRawPlane : 0);
+ #pragma unroll 1
+@@ -121,18 +130,18 @@ struct Fp8Tiles {
+             const int key = e / (kDim / 8);
+             const float scale = reinterpret_cast<const float*>(src + kTile)[key];
+             *reinterpret_cast<uint4*>(expanded + piece(key, e % (kDim / 8))) =
+-                tf_kv_fp8::bf16x8(src + e * 8, scale);
++                expand8<Native>(src + e * 8, scale);
+         }
+     }
+ };
+ 
+ // A block's prompt pairs (tile of kPairs pairs, key head, chunk).
+-template <typename Cache, bool Pipeline = false>
++template <typename Cache, bool Pipeline = false, bool Fused = false, bool Fp8Qk = false, bool Native = false>
+ __device__ __forceinline__ void promptTile(const uint16_t* __restrict__ q, const Cache* __restrict__ kc,
+                                            const Cache* __restrict__ vc, const uint16_t* __restrict__ tab,
+                                            const Seg* __restrict__ segs, float* __restrict__ part_o,
+                                            float2* __restrict__ part_ml, int heads, int kv_heads, int ring,
+-                                           int chunk, int c0, int chunks, float scale, uint16_t* smem) {
++                                           int chunk, int c0, int chunks, float scale, uint16_t* smem, const uint16_t* proj = nullptr) {
+     const Seg s = segs[0];
+     const int group = heads / kv_heads;
+     const int total = s.n * group;
+@@ -140,6 +149,7 @@ __device__ __forceinline__ void promptTile(const uint16_t* __restrict__ q, const
+     const int m0 = static_cast<int>(blockIdx.x) * pairs;
+     if (m0 >= total) return;
+     const int tile_hi = s.p0 + min(m0 + pairs - 1, total - 1) / group;
++    const int tile_first = s.p0 + m0 / group;
+     const int kvh = blockIdx.y;
+     const int c = c0 + static_cast<int>(blockIdx.z);
+     const int b_lo = c * chunk, b_hi = b_lo + chunk - 1;
+@@ -154,7 +164,8 @@ __device__ __forceinline__ void promptTile(const uint16_t* __restrict__ q, const
+     int pos[2];
+     bool ok[2];
+     size_t prow[2];
+-    uint32_t qa[8][4];
++    uint32_t qa[Fp8Qk ? 4 : 8][4];
++    float qscale[2];
+     for (int i = 0; i < 2; ++i) {
+         const int mr = w0 + g + i * 8;
+         ok[i] = mr < total;
+@@ -162,27 +173,22 @@ __device__ __forceinline__ void promptTile(const uint16_t* __restrict__ q, const
+         pos[i] = ok[i] ? s.p0 + lr : -1;
+         prow[i] = static_cast<size_t>(s.row0 + lr) * heads + kvh * group + (ok[i] ? mr % group : 0);
+     }
+-    for (int k = 0; k < 8; ++k) {
+-        for (int i = 0; i < 2; ++i) {
+-            const uint32_t* src = reinterpret_cast<const uint32_t*>(q + prow[i] * kDim + 16 * k + 2 * t);
+-            qa[k][i] = ok[i] ? src[0] : 0u;
+-            qa[k][i + 2] = ok[i] ? src[4] : 0u;
+-        }
+-    }
++    query<Fp8Qk>(q, prow, ok, t, qa, qscale);
+     float acc[16][4] = {};
+     float m[2] = {-INFINITY, -INFINITY}, l[2] = {};
+     float O[Pipeline ? 1 : 16][4] = {};
+     float M[2] = {-INFINITY, -INFINITY}, L[2] = {0.0f, 0.0f};
+     const size_t head_base = s.offset() + static_cast<size_t>(kvh) * ring * kDim;
+     // ldmatrix lanes: K rows 8j + (lane & 7), pieces 2k + lane / 8; V rows 16u + lane % 16, pieces n + lane / 16
+-    const int k_row = lane & 7, k_pc = lane >> 3;
+     const int v_row = lane & 15, v_pc = lane >> 4;
+     constexpr bool fp8 = sizeof(Cache) == 1;
+     const Fp8Tiles pipe{smem};
++    uint16_t* bias_scores = Fused ? smem + kPipelineHalves + kProjHalves + warp * 16 * kBiasStride : nullptr;
+     const size_t scale_base = s.offset() + static_cast<size_t>(kv_heads) * ring * kDim
+         + static_cast<size_t>(kvh) * ring * sizeof(float);
+     if constexpr (Pipeline) {
+-        pipe.load(0, kc, vc, head_base, scale_base, s.physical(b_lo, ring), b_lo, b_lo, k_hi);
++        pipe.load<Fp8Qk, Fused>(0, kc, vc, head_base, scale_base, s.physical(b_lo, ring),
++                                    b_lo, b_lo, k_hi, proj, tile_first);
+     } else if constexpr (!fp8) {
+         for (int st = 0; st < kStages - 1; ++st) {
+             if (st < n_tiles) loadTile(smem + st * kStage, smem + st * kStage + kTile, kc, vc, head_base,
+@@ -202,9 +208,10 @@ __device__ __forceinline__ void promptTile(const uint16_t* __restrict__ q, const
+             tf_common::cp_wait<0>();
+             __syncthreads();
+             if (it + 1 < n_tiles)
+-                pipe.load(it + 1, kc, vc, head_base, scale_base, s.physical(kt + kKeys, ring), kt + kKeys, b_lo, k_hi);
+-            pipe.expand<false>(it);
+-            __syncthreads();
++                pipe.load<Fp8Qk, Fused>(it + 1, kc, vc, head_base, scale_base, s.physical(kt + kKeys, ring),
++                                        kt + kKeys, b_lo, k_hi, proj, tile_first);
++            if constexpr (!Fp8Qk) pipe.expand<false, Native>(it);
++            if constexpr (!Fp8Qk) __syncthreads();
+         } else if constexpr (fp8) {
+             __syncthreads();
+             loadTile8(smem, smem + kTile, kc, vc, head_base, scale_base, s.physical(kt, ring), kt, k_hi);
+@@ -224,18 +231,24 @@ __device__ __forceinline__ void promptTile(const uint16_t* __restrict__ q, const
+         const uint16_t* vs = Pipeline ? ks : ks + kTile;
+         uint32_t pk[8][2];
+         if (busy && kt <= w_last) {  // a tile past all of a warp's rows is an exact no-op
++            const int d0 = RelTile::start(w_first, kt);
++            const RelTile rel{Fused ? RelTile::band(smem, it) : nullptr, bias_scores};
++            const uint8_t* raw = Fp8Qk ? pipe.raw(it) : nullptr;
++            const float* kscale = Fp8Qk ? reinterpret_cast<const float*>(raw + kTile) : nullptr;
++            if constexpr (Fused) {
++                if (d0 < kExtent) rel.multiply(tab, prow, ok, tile_first, w_first, kt, g, t);
++            }
+             float sc[8][4];
+             for (int j = 0; j < 8; ++j) {
+                 sc[j][0] = sc[j][1] = sc[j][2] = sc[j][3] = 0.0f;
+-                for (int k = 0; k < 8; k += 2) {
+-                    uint32_t b[4];
+-                    qmm_frag::ldmatrix4(b, tf_common::smem(ks + piece(8 * j + k_row, 2 * k + k_pc)));
+-                    qmm_frag::mma(sc[j], qa[k][0], qa[k][1], qa[k][2], qa[k][3], b[0], b[1]);
+-                    qmm_frag::mma(sc[j], qa[k + 1][0], qa[k + 1][1], qa[k + 1][2], qa[k + 1][3], b[2], b[3]);
++                score<Fp8Qk>(sc[j], qa, ks, raw, j, lane);
++                if constexpr (Fp8Qk) {
++                    for (int e = 0; e < 4; ++e)
++                        sc[j][e] *= qscale[e >> 1] * kscale[8 * j + 2 * t + (e & 1)];
+                 }
+             }
+             float mx[2] = {-INFINITY, -INFINITY};
+-            if (!Pipeline && full && kt + kKeys - 1 + kExtent <= w_first) {  // every key live, every bias 0
++            if (!Pipeline && full && d0 >= kExtent) {  // every key live, every bias 0
+                 for (int j = 0; j < 8; ++j) {
+                     for (int e = 0; e < 4; ++e) {
+                         const int i = e >> 1;
+@@ -251,42 +264,17 @@ __device__ __forceinline__ void promptTile(const uint16_t* __restrict__ q, const
+                         const int kp = kt + 8 * j + 2 * t + (e & 1);
+                         const bool live = ok[i] && kp <= pos[i] && (Pipeline || (kp >= s_lo && kp <= s_hi));
+                         const int d = pos[i] - kp;
+-                        const float bias = live && d < kExtent ? bf(tab[prow[i] * kExtent + d]) : 0.0f;
++                        const float bias = relBias<Fused>(tab, rel, prow[i], g + 8 * i, d, d0, live);
+                         sc[j][e] = live ? (sc[j][e] * scale + bias) * kLog2e : -INFINITY;
+                         mx[i] = fmaxf(mx[i], sc[j][e]);
+                     }
+                 }
+             }
+-            float alpha[2], mu[2];
+-            for (int i = 0; i < 2; ++i) {
+-                mx[i] = fmaxf(mx[i], __shfl_xor_sync(0xffffffffu, mx[i], 1));
+-                mx[i] = fmaxf(mx[i], __shfl_xor_sync(0xffffffffu, mx[i], 2));
+-                const float mn = fmaxf(m[i], mx[i]);
+-                mu[i] = mn == -INFINITY ? 0.0f : mn;
+-                alpha[i] = exp2f(m[i] - mu[i]);
+-                m[i] = mn;
+-                l[i] *= alpha[i];
+-            }
+-            for (int j = 0; j < 8; ++j) {
+-                uint16_t p[4];
+-                for (int e = 0; e < 4; ++e) {
+-                    const int i = e >> 1;
+-                    p[e] = tobf(exp2f(sc[j][e] - mu[i]));
+-                    l[i] += bf(p[e]);
+-                }
+-                pk[j][0] = pack(p[0], p[1]);
+-                pk[j][1] = pack(p[2], p[3]);
+-            }
+-            for (int n = 0; n < 16; ++n) {
+-                acc[n][0] *= alpha[0];
+-                acc[n][1] *= alpha[0];
+-                acc[n][2] *= alpha[1];
+-                acc[n][3] *= alpha[1];
+-            }
++            normalize(sc, mx, m, l, pk, acc);
+         }
+         if constexpr (Pipeline) {
+             __syncthreads();
+-            pipe.expand<true>(it);
++            pipe.expand<true, Native>(it);
+             __syncthreads();
+         }
+         if (busy && kt <= w_last) {
+@@ -334,12 +322,12 @@ __device__ __forceinline__ void promptTile(const uint16_t* __restrict__ q, const
+ // Copyright 2026 MiaAI-Lab (Apache-2.0), adapted from patch 0009.
+ 
+ // One sliding prompt CTA shares K/V tiles across 128 row/head pairs and merges its own chunks, sink and gate.
+-template <typename Cache, bool Pipeline = false>
++template <typename Cache, bool Pipeline = false, bool Fused = false, bool Fp8Qk = false, bool Native = false>
+ __device__ __forceinline__ void slideTile(const uint16_t* __restrict__ q, const Cache* __restrict__ kc,
+                                           const Cache* __restrict__ vc, const uint16_t* __restrict__ tab,
+                                           const Seg* __restrict__ segs, const uint16_t* __restrict__ sink,
+                                           const uint16_t* __restrict__ gate, uint16_t* __restrict__ out, int heads,
+-                                          int kv_heads, int ring, int window, int chunk, float scale, uint16_t* smem) {
++                                          int kv_heads, int ring, int window, int chunk, float scale, uint16_t* smem, const uint16_t* proj = nullptr) {
+     const Seg s = segs[0];
+     const int group = heads / kv_heads;
+     const int total = s.n * group;
+@@ -347,16 +335,19 @@ __device__ __forceinline__ void slideTile(const uint16_t* __restrict__ q, const
+     const int m0 = static_cast<int>(blockIdx.x) * pairs;
+     if (m0 >= total) return;
+     const int tile_hi = s.p0 + min(m0 + pairs - 1, total - 1) / group;
++    const int tile_first = s.p0 + m0 / group;
+     const int tile_lo = max(0, s.p0 + m0 / group - window + 1);
+     const int kvh = blockIdx.y;
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+     const int w0 = m0 + warp * 16;
+     const bool busy = w0 < total;
++    const int w_first = s.p0 + w0 / group;
+     const int w_last = s.p0 + min(w0 + 15, total - 1) / group;
+     int pos[2], lo[2];
+     bool ok[2];
+     size_t prow[2];
+-    uint32_t qa[8][4];
++    uint32_t qa[Fp8Qk ? 4 : 8][4];
++    float qscale[2];
+     for (int i = 0; i < 2; ++i) {
+         const int mr = w0 + g + i * 8;
+         ok[i] = mr < total;
+@@ -365,28 +356,23 @@ __device__ __forceinline__ void slideTile(const uint16_t* __restrict__ q, const
+         lo[i] = max(0, pos[i] - window + 1);
+         prow[i] = static_cast<size_t>(s.row0 + lr) * heads + kvh * group + (ok[i] ? mr % group : 0);
+     }
+-    for (int k = 0; k < 8; ++k) {
+-        for (int i = 0; i < 2; ++i) {
+-            const uint32_t* src = reinterpret_cast<const uint32_t*>(q + prow[i] * kDim + 16 * k + 2 * t);
+-            qa[k][i] = ok[i] ? src[0] : 0u;
+-            qa[k][i + 2] = ok[i] ? src[4] : 0u;
+-        }
+-    }
++    query<Fp8Qk>(q, prow, ok, t, qa, qscale);
+     float acc[16][4] = {};
+     float m[2] = {-INFINITY, -INFINITY}, l[2] = {};
+     float O[Pipeline ? 1 : 16][4] = {};  // the merge's running o, ll and mm a row
+     float MM[2] = {-INFINITY, -INFINITY}, LL[2] = {0.0f, 0.0f};
+     const size_t head_base = s.off + static_cast<size_t>(kvh) * ring * kDim;
+-    const int k_row = lane & 7, k_pc = lane >> 3;
+     const int v_row = lane & 15, v_pc = lane >> 4;
+     constexpr bool fp8 = sizeof(Cache) == 1;
+     const Fp8Tiles pipe{smem};
++    uint16_t* bias_scores = Fused ? smem + kPipelineHalves + kProjHalves + warp * 16 * kBiasStride : nullptr;
+     const size_t scale_base = s.off + static_cast<size_t>(kv_heads) * ring * kDim
+         + static_cast<size_t>(kvh) * ring * sizeof(float);
+     const int first = tile_lo & ~(kKeys - 1);
+     const int n_tiles = (tile_hi - first) / kKeys + 1;
+     if constexpr (Pipeline) {
+-        pipe.load(0, kc, vc, head_base, scale_base, first % ring, first, tile_lo, tile_hi);
++        pipe.load<Fp8Qk, Fused>(0, kc, vc, head_base, scale_base, first % ring,
++                                    first, tile_lo, tile_hi, proj, tile_first);
+     } else if constexpr (!fp8) {
+         for (int st = 0; st < kStages - 1; ++st) {
+             if (st < n_tiles) loadTile(smem + st * kStage, smem + st * kStage + kTile, kc, vc, head_base,
+@@ -407,9 +393,10 @@ __device__ __forceinline__ void slideTile(const uint16_t* __restrict__ q, const
+             tf_common::cp_wait<0>();
+             __syncthreads();
+             if (it + 1 < n_tiles)
+-                pipe.load(it + 1, kc, vc, head_base, scale_base, (kt + kKeys) % ring, kt + kKeys, tile_lo, tile_hi);
+-            pipe.expand<false>(it);
+-            __syncthreads();
++                pipe.load<Fp8Qk, Fused>(it + 1, kc, vc, head_base, scale_base, (kt + kKeys) % ring,
++                                        kt + kKeys, tile_lo, tile_hi, proj, tile_first);
++            if constexpr (!Fp8Qk) pipe.expand<false, Native>(it);
++            if constexpr (!Fp8Qk) __syncthreads();
+         } else if constexpr (fp8) {
+             __syncthreads();
+             loadTile8<true>(smem, smem + kTile, kc, vc, head_base, scale_base, kt % ring, kt, tile_hi, tile_lo);
+@@ -429,14 +416,20 @@ __device__ __forceinline__ void slideTile(const uint16_t* __restrict__ q, const
+         const uint16_t* vs = Pipeline ? ks : ks + kTile;
+         uint32_t pk[8][2];
+         if (busy && kt <= w_last) {
++            const int d0 = RelTile::start(w_first, kt);
++            const RelTile rel{Fused ? RelTile::band(smem, it) : nullptr, bias_scores};
++            const uint8_t* raw = Fp8Qk ? pipe.raw(it) : nullptr;
++            const float* kscale = Fp8Qk ? reinterpret_cast<const float*>(raw + kTile) : nullptr;
++            if constexpr (Fused) {
++                if (d0 < kExtent) rel.multiply(tab, prow, ok, tile_first, w_first, kt, g, t);
++            }
+             float sc[8][4];
+             for (int j = 0; j < 8; ++j) {
+                 sc[j][0] = sc[j][1] = sc[j][2] = sc[j][3] = 0.0f;
+-                for (int k = 0; k < 8; k += 2) {
+-                    uint32_t b[4];
+-                    qmm_frag::ldmatrix4(b, tf_common::smem(ks + piece(8 * j + k_row, 2 * k + k_pc)));
+-                    qmm_frag::mma(sc[j], qa[k][0], qa[k][1], qa[k][2], qa[k][3], b[0], b[1]);
+-                    qmm_frag::mma(sc[j], qa[k + 1][0], qa[k + 1][1], qa[k + 1][2], qa[k + 1][3], b[2], b[3]);
++                score<Fp8Qk>(sc[j], qa, ks, raw, j, lane);
++                if constexpr (Fp8Qk) {
++                    for (int e = 0; e < 4; ++e)
++                        sc[j][e] *= qscale[e >> 1] * kscale[8 * j + 2 * t + (e & 1)];
+                 }
+             }
+             float mx[2] = {-INFINITY, -INFINITY};
+@@ -446,41 +439,16 @@ __device__ __forceinline__ void slideTile(const uint16_t* __restrict__ q, const
+                     const int kp = kt + 8 * j + 2 * t + (e & 1);
+                     const bool live = ok[i] && kp >= lo[i] && kp <= pos[i] && (Pipeline || (kp >= s_lo && kp <= s_hi));
+                     const int d = pos[i] - kp;
+-                    const float bias = live && d < kExtent ? bf(tab[prow[i] * kExtent + d]) : 0.0f;
++                    const float bias = relBias<Fused>(tab, rel, prow[i], g + 8 * i, d, d0, live);
+                     sc[j][e] = live ? (sc[j][e] * scale + bias) * kLog2e : -INFINITY;
+                     mx[i] = fmaxf(mx[i], sc[j][e]);
+                 }
+             }
+-            float alpha[2], mu[2];
+-            for (int i = 0; i < 2; ++i) {
+-                mx[i] = fmaxf(mx[i], __shfl_xor_sync(0xffffffffu, mx[i], 1));
+-                mx[i] = fmaxf(mx[i], __shfl_xor_sync(0xffffffffu, mx[i], 2));
+-                const float mn = fmaxf(m[i], mx[i]);
+-                mu[i] = mn == -INFINITY ? 0.0f : mn;
+-                alpha[i] = exp2f(m[i] - mu[i]);
+-                m[i] = mn;
+-                l[i] *= alpha[i];
+-            }
+-            for (int j = 0; j < 8; ++j) {
+-                uint16_t p[4];
+-                for (int e = 0; e < 4; ++e) {
+-                    const int i = e >> 1;
+-                    p[e] = tobf(exp2f(sc[j][e] - mu[i]));
+-                    l[i] += bf(p[e]);
+-                }
+-                pk[j][0] = pack(p[0], p[1]);
+-                pk[j][1] = pack(p[2], p[3]);
+-            }
+-            for (int n = 0; n < 16; ++n) {
+-                acc[n][0] *= alpha[0];
+-                acc[n][1] *= alpha[0];
+-                acc[n][2] *= alpha[1];
+-                acc[n][3] *= alpha[1];
+-            }
++            normalize(sc, mx, m, l, pk, acc);
+         }
+         if constexpr (Pipeline) {
+             __syncthreads();
+-            pipe.expand<true>(it);
++            pipe.expand<true, Native>(it);
+             __syncthreads();
+         }
+         if (busy && kt <= w_last) {
+@@ -566,7 +534,7 @@ extern "C" __global__ void __maxnreg__(192)
+                                      chunk, c0, chunks, scale, smem);
+ }
+ #endif
+-#undef TF_INK2_PROMPT_ARGS
++
+ 
+ #define TF_INK2_SLIDE_ARGS(Cache) \
+     const uint16_t* __restrict__ q, const Cache* __restrict__ kc, const Cache* __restrict__ vc, \
+@@ -591,4 +559,30 @@ extern "C" __global__ void __maxnreg__(192)
+                                     window, chunk, scale, smem);
+ }
+ #endif
++// Keep the v3 entry points for the all-off mode.
++#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 1200
++#define TF_INK2_SCORE_VARIANT(Name, Fused, Qk, Native)                                                            \
++    extern "C" __global__ void __maxnreg__(224)                                                                  \
++        tf_ink2_attn_prompt_fp8_##Name(TF_INK2_PROMPT_ARGS(uint8_t), const uint16_t* __restrict__ proj) {          \
++        extern __shared__ __align__(16) uint16_t smem[];                                                         \
++        ink2p::promptTile<uint8_t, true, Fused, Qk, Native>(q, kc, vc, tab, segs, part_o, part_ml, heads, kv_heads, \
++                                                         ring, chunk, c0, chunks, scale, smem, proj);           \
++    }                                                                                                           \
++    extern "C" __global__ void __maxnreg__(224)                                                                  \
++        tf_ink2_attn_slide_fp8_##Name(TF_INK2_SLIDE_ARGS(uint8_t), const uint16_t* __restrict__ proj) {            \
++        extern __shared__ __align__(16) uint16_t smem[];                                                         \
++        ink2p::slideTile<uint8_t, true, Fused, Qk, Native>(q, kc, vc, tab, segs, sink, gate, out, heads, kv_heads,  \
++                                                        ring, window, chunk, scale, smem, proj);                \
++    }
++
++TF_INK2_SCORE_VARIANT(rel, true, false, false)
++TF_INK2_SCORE_VARIANT(qk, false, true, false)
++TF_INK2_SCORE_VARIANT(rel_qk, true, true, false)
++TF_INK2_SCORE_VARIANT(widen, false, false, true)
++TF_INK2_SCORE_VARIANT(rel_widen, true, false, true)
++TF_INK2_SCORE_VARIANT(qk_widen, false, true, true)
++TF_INK2_SCORE_VARIANT(rel_qk_widen, true, true, true)
++#undef TF_INK2_SCORE_VARIANT
++#endif
++#undef TF_INK2_PROMPT_ARGS
+ #undef TF_INK2_SLIDE_ARGS
+diff --git a/zig/kernels/cuda/inkling2/prompt_score.cuh b/zig/kernels/cuda/inkling2/prompt_score.cuh
+new file mode 100644
+index 0000000000..9a5b9e5e6d
+--- /dev/null
++++ b/zig/kernels/cuda/inkling2/prompt_score.cuh
+@@ -0,0 +1,187 @@
++// Prompt score fragments for the eight-warp attention tiles.
++#pragma once
++
++#include "mma4.cuh"
++
++// Bias band source: knapcio/Inkling-2-Mini-1x-DGX-Spark @ 426bc928, Zbigniew Majewski, MIT.
++
++// Source file: overlay/inkling_attn/csrc/attn_kernel.cuh.
++
++// FP8 scaling source: MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold @ b275a5ae, MiaAI Lab, Apache-2.0.
++
++// Source file: zig/kernels/cuda/ck_lane.cu.
++
++namespace ink2p {
++
++constexpr int kRelTaps = 16;
++constexpr int kProjBand = 128;
++constexpr int kBiasCols = 80;  // 64 keys, up to five more distances at GQA >= 3, and alignment
++constexpr int kBiasStride = 88;  // each row starts 44 banks apart
++constexpr int kPipelineHalves = kTile + 2 * kRawPlane;
++constexpr int kProjHalves = 2 * kRelTaps * kProjBand;
++static_assert(kThreads == kRelTaps * (kProjBand / 8));
++static_assert(kBiasCols + (kPairs - 1) / 3 + 1 <= kProjBand);
++
++struct RelTile {
++    uint16_t* weights;
++    uint16_t* scores;
++
++    __device__ static int start(int first, int kt) {
++        return max(0, (first - kt - kKeys + 1) & ~7);
++    }
++
++    __device__ static int column(int tap, int d) { return d ^ ((tap & 7) * 8); }
++
++    __device__ static uint16_t* band(uint16_t* smem, int it) {
++        return smem + kPipelineHalves + (it & 1) * (kRelTaps * kProjBand);
++    }
++
++    __device__ static void stage(uint16_t* weights, const uint16_t* proj, int first, int kt) {
++        if (first - kt - kKeys + 1 >= kExtent) return;
++        const int base = start(first, kt);
++        const int tap = threadIdx.x / (kProjBand / 8);
++        const int d = threadIdx.x % (kProjBand / 8) * 8;
++        const bool in = base + d < kExtent;
++        tf_common::cp16z(weights + tap * kProjBand + column(tap, d),
++                         proj + (in ? tap * kExtent + base + d : 0), in);
++    }
++
++    __device__ void multiply(const uint16_t* rel, const size_t (&rows)[2], const bool (&ok)[2],
++                             int first, int w_first, int kt, int g, int t) const {
++        uint32_t a[4];
++        for (int i = 0; i < 2; ++i) {
++            const auto* src = reinterpret_cast<const uint32_t*>(rel + rows[i] * kRelTaps) + t;
++            a[i] = ok[i] ? src[0] : 0;
++            a[i + 2] = ok[i] ? src[4] : 0;
++        }
++        const int base = start(first, kt);
++        const int tap = (4 * g + t) & 15;
++        const int j0 = start(w_first, kt) - base;
++        for (int j = 0; j < kBiasCols; j += 8) {
++            uint32_t b0, b1;
++            const unsigned addr = tf_common::smem(weights + tap * kProjBand + column(tap, j0 + j));
++            asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0, %1}, [%2];"
++                : "=r"(b0), "=r"(b1) : "r"(addr));
++            float bias[4] = {};
++            qmm_frag::mma(bias, a[0], a[1], a[2], a[3], b0, b1);
++            auto* dst = reinterpret_cast<uint32_t*>(scores + g * kBiasStride + j + 2 * t);
++            dst[0] = pack(tobf(bias[0]), tobf(bias[1]));
++            dst[8 * kBiasStride / 2] = pack(tobf(bias[2]), tobf(bias[3]));
++        }
++        __syncwarp();
++    }
++};
++
++__device__ __forceinline__ uint32_t quant4(const uint16_t* x, float inv) {
++    const auto lo = __nv_cvt_float2_to_fp8x2(make_float2(bf(x[0]) * inv, bf(x[1]) * inv), __NV_SATFINITE, __NV_E4M3);
++    const auto hi = __nv_cvt_float2_to_fp8x2(make_float2(bf(x[2]) * inv, bf(x[3]) * inv), __NV_SATFINITE, __NV_E4M3);
++    return pack(lo, hi);
++}
++
++template <bool Fp8Qk>
++__device__ __forceinline__ void query(const uint16_t* q, const size_t (&rows)[2], const bool (&ok)[2], int t,
++                                     uint32_t (&a)[Fp8Qk ? 4 : 8][4], float (&scales)[2]) {
++    for (int i = 0; i < 2; ++i) {
++        const uint16_t* src = q + rows[i] * kDim;
++        if constexpr (Fp8Qk) {
++            float amax = 0.0f;
++            for (int j = 0; j < kDim; j += 16)
++                for (int e = 0; e < 4; ++e) amax = fmaxf(amax, fabsf(bf(src[j + 4 * t + e])));
++            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
++            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
++            const float inv = amax > 0.0f ? 448.0f / amax : 1.0f;
++            scales[i] = amax > 0.0f ? amax / 448.0f : 1.0f;
++            for (int k = 0; k < 4; ++k) {
++                a[k][i] = ok[i] ? quant4(src + 32 * k + 4 * t, inv) : 0u;
++                a[k][i + 2] = ok[i] ? quant4(src + 32 * k + 4 * t + 16, inv) : 0u;
++            }
++        } else {
++            for (int k = 0; k < 8; ++k) {
++                const auto* words = reinterpret_cast<const uint32_t*>(src + 16 * k + 2 * t);
++                a[k][i] = ok[i] ? words[0] : 0u;
++                a[k][i + 2] = ok[i] ? words[4] : 0u;
++            }
++        }
++    }
++}
++
++template <bool Fp8Qk>
++__device__ __forceinline__ void score(float (&s)[4], const uint32_t (&qa)[Fp8Qk ? 4 : 8][4],
++                                     const uint16_t* ks, const uint8_t* raw, int j, int lane) {
++    if constexpr (Fp8Qk) {
++        const int key = 8 * j + (lane >> 2);
++        const auto* krow = reinterpret_cast<const uint32_t*>(raw + key * kDim) + (lane & 3);
++        for (int k = 0; k < 4; ++k) {
++            const int swizzle = key & 7;
++            mma4::mma_fp8(s, qa[k], krow[((2 * k) ^ swizzle) * 4], krow[((2 * k + 1) ^ swizzle) * 4]);
++        }
++    } else {
++        for (int k = 0; k < 8; k += 2) {
++            uint32_t b[4];
++            qmm_frag::ldmatrix4(b, tf_common::smem(ks + piece(8 * j + (lane & 7), 2 * k + (lane >> 3))));
++            qmm_frag::mma(s, qa[k][0], qa[k][1], qa[k][2], qa[k][3], b[0], b[1]);
++            qmm_frag::mma(s, qa[k + 1][0], qa[k + 1][1], qa[k + 1][2], qa[k + 1][3], b[2], b[3]);
++        }
++    }
++}
++
++template <bool Fused>
++__device__ __forceinline__ float relBias(const uint16_t* tab, const RelTile& rel, size_t row, int qrow,
++                                        int d, int d0, bool live) {
++    if (!live || d >= kExtent) return 0.0f;
++    if constexpr (Fused) return bf(rel.scores[qrow * kBiasStride + d - d0]);
++    return bf(tab[row * kExtent + d]);
++}
++
++// MiaAI Lab, Apache-2.0, MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold patch 0024, 98c2e59e, this file.
++template <bool Native>
++__device__ __forceinline__ uint4 expand8(const uint8_t* src, float scale) {
++#if defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && __CUDA_ARCH_FAMILY_SPECIFIC__ >= 1200 && \
++    (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1302)
++    if constexpr (Native) {
++        const uint64_t codes = *reinterpret_cast<const uint64_t*>(src);
++        uint4 result;
++        auto* words = reinterpret_cast<uint32_t*>(&result);
++        for (int i = 0; i < 4; ++i) {
++            const uint16_t pair = static_cast<uint16_t>(codes >> (16 * i));
++            uint32_t widened;
++            asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(widened) : "h"(pair));
++            words[i] = pack(tobf(bf(widened) * scale), tobf(bf(widened >> 16) * scale));
++        }
++        return result;
++    }
++#endif
++    return tf_kv_fp8::bf16x8(src, scale);
++}
++
++__device__ __forceinline__ void normalize(const float (&sc)[8][4], float (&mx)[2], float (&m)[2],
++                                         float (&l)[2], uint32_t (&pk)[8][2], float (&acc)[16][4]) {
++    float alpha[2], mu[2];
++    for (int i = 0; i < 2; ++i) {
++        mx[i] = fmaxf(mx[i], __shfl_xor_sync(0xffffffffu, mx[i], 1));
++        mx[i] = fmaxf(mx[i], __shfl_xor_sync(0xffffffffu, mx[i], 2));
++        const float mn = fmaxf(m[i], mx[i]);
++        mu[i] = mn == -INFINITY ? 0.0f : mn;
++        alpha[i] = exp2f(m[i] - mu[i]);
++        m[i] = mn;
++        l[i] *= alpha[i];
++    }
++    for (int j = 0; j < 8; ++j) {
++        uint16_t p[4];
++        for (int e = 0; e < 4; ++e) {
++            const int i = e >> 1;
++            p[e] = tobf(exp2f(sc[j][e] - mu[i]));
++            l[i] += bf(p[e]);
++        }
++        pk[j][0] = pack(p[0], p[1]);
++        pk[j][1] = pack(p[2], p[3]);
++    }
++    for (int n = 0; n < 16; ++n) {
++        acc[n][0] *= alpha[0];
++        acc[n][1] *= alpha[0];
++        acc[n][2] *= alpha[1];
++        acc[n][3] *= alpha[1];
++    }
++}
++
++}  // namespace ink2p
+diff --git a/zig/src/families/inkling2/kernels.zig b/zig/src/families/inkling2/kernels.zig
+index b30eacce52..4615bf5bf3 100644
+--- a/zig/src/families/inkling2/kernels.zig
++++ b/zig/src/families/inkling2/kernels.zig
+@@ -1,6 +1,7 @@
+ //! Inkling 2's attention kernels (inkling2/attention.cu): the launch plan's geometry and the four launches.
+ const std = @import("std");
+ const cuda = @import("cuda");
++const environment = @import("sys").environment;
+ 
+ pub const head_dim = 128;
+ pub const d_rel = 16;
+@@ -22,6 +23,7 @@ pub const prompt_threads = 256;
+ pub const prompt_shared_fp8 = 2 * tile_keys * head_dim * 2;
+ pub const prompt_shared = 3 * prompt_shared_fp8;
+ const pipeline_shared = 4 * tile_keys * (head_dim + @sizeOf(f32)) + tile_keys * head_dim * 2;
++const fused_shared = pipeline_shared + (2 * d_rel * 128 + 8 * 16 * 88) * @sizeOf(u16);
+ pub const sliding_prompt_min_rows = 64;
+ pub const prefetch_shared_fp8 = 2 * tile_keys * ((head_dim + 8) * 2 + head_dim + @sizeOf(f32));
+ 
+@@ -95,6 +97,21 @@ pub fn partialBytes(rows: usize, heads: u32, n_chunks: u32) usize {
+     return rows * heads * n_chunks * (head_dim * 4 + 8);
+ }
+ 
++const PromptScore = struct {
++    global: cuda.Function,
++    sliding: ?cuda.Function,
++
++    fn load(m: cuda.Module, slide: bool, comptime suffix: []const u8, fused: bool) !PromptScore {
++        const global = try m.function("tf_ink2_attn_prompt_fp8_" ++ suffix);
++        const sliding = if (slide) try m.function("tf_ink2_attn_slide_fp8_" ++ suffix) else null;
++        const shared: u32 = if (fused) fused_shared else pipeline_shared;
++        try global.allowDynamicShared(shared);
++        if (sliding) |f| try f.allowDynamicShared(shared);
++        return .{ .global = global, .sliding = sliding };
++    }
++};
++
++// MiaAI Lab, Apache-2.0, MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold patch 0024, 98c2e59e, this file.
+ pub const Kernels = struct {
+     mod: cuda.Module,
+     prep: cuda.Function,
+@@ -113,6 +130,9 @@ pub const Kernels = struct {
+     attn_prompt_pipeline: ?cuda.Function = null,
+     attn_slide_pipeline: ?cuda.Function = null,
+     attn_slide: ?[2]cuda.Function = null,
++    score: ?PromptScore = null,
++    fused_score: ?PromptScore = null,
++    trim_prompt_grid: bool = false,
+ 
+     pub fn load(d: *const cuda.Driver) !Kernels {
+         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
+@@ -123,14 +143,14 @@ pub const Kernels = struct {
+         const attn_prompt = try pmod.function("tf_ink2_attn_prompt");
+         try attn_prompt.allowDynamicShared(prompt_shared);
+         const attn_prompt_fp8 = try pmod.function("tf_ink2_attn_prompt_fp8");
+-        const slide_on = try @import("sys").environment.read(bool, "TF_INKLING2_PREFILL_SLIDE", true);
++        const slide_on = try environment.read(bool, "TF_INKLING2_PREFILL_SLIDE", true);
+         const attn_slide: ?[2]cuda.Function = if (slide_on) .{
+             try pmod.function("tf_ink2_attn_slide"),
+             try pmod.function("tf_ink2_attn_slide_fp8"),
+         } else null;
+         if (attn_slide) |slide| try slide[0].allowDynamicShared(prompt_shared);
+         const sm = try d.currentCapability();
+-        const tiled = sm == 121;
++        const tiled = sm == 121 or (sm == 120 and try environment.read(bool, "TF_INKLING2_REL_TABLE_TILED", false));
+         const pipeline = sm >= 120;
+         var k: Kernels = .{
+             .mod = mod,
+@@ -152,10 +172,35 @@ pub const Kernels = struct {
+         };
+         if (k.attn_prompt_pipeline) |f| try f.allowDynamicShared(pipeline_shared);
+         if (k.attn_slide_pipeline) |f| try f.allowDynamicShared(pipeline_shared);
+-        if (try @import("sys").environment.read(bool, "TF_INKLING2_ATTN_FP8_PREFETCH", true)) try k.enableFp8Prefetch();
++        if (pipeline) {
++            const qk = try environment.read(bool, "TF_INKLING2_PROMPT_FP8_QK", false);
++            const widen = try environment.read(bool, "TF_INKLING2_PROMPT_FP8_WIDEN", false);
++            const fused = try environment.read(bool, "TF_INKLING2_PROMPT_REL_BIAS", sm == 120);
++            k.score = if (qk and widen) try PromptScore.load(pmod, slide_on, "qk_widen", false) else if (qk)
++                try PromptScore.load(pmod, slide_on, "qk", false)
++            else if (widen)
++                try PromptScore.load(pmod, slide_on, "widen", false)
++            else
++                null;
++            if (fused) try k.enableFusedPrompt(qk, widen);
++        }
++        k.trim_prompt_grid = try environment.read(bool, "TF_INKLING2_PROMPT_GRID_TRIM", sm == 120);
++        if (try environment.read(bool, "TF_INKLING2_ATTN_FP8_PREFETCH", true)) try k.enableFp8Prefetch();
+         return k;
+     }
+ 
++    pub fn enableFusedPrompt(k: *Kernels, qk: bool, widen: bool) !void {
++        const slide = k.attn_slide != null;
++        k.fused_score = if (qk and widen)
++            try PromptScore.load(k.pmod, slide, "rel_qk_widen", true)
++        else if (qk)
++            try PromptScore.load(k.pmod, slide, "rel_qk", true)
++        else if (widen)
++            try PromptScore.load(k.pmod, slide, "rel_widen", true)
++        else
++            try PromptScore.load(k.pmod, slide, "rel", true);
++    }
++
+     pub fn enableFp8Prefetch(k: *Kernels) !void {
+         const f = try k.mod.function("tf_ink2_attn_fp8_prefetch");
+         try f.allowDynamicShared(prefetch_shared_fp8);
+@@ -186,6 +231,8 @@ pub const Rows = struct {
+     streams: u32 = 1, // segments in `segs`: one stream's prompt rows take the prompt kernel
+     sliding_prompt: bool = false,
+     decode: bool = false,
++    prompt_last_pos: ?u32 = null,
++    relative: ?struct { state: u64, projection: u64 } = null,
+ };
+ 
+ fn int(x: anytype) c_int {
+@@ -258,21 +305,35 @@ pub fn relTable(k: *const Kernels, s: cuda.Stream, r: Rows, rel: u64, proj: u64,
+ 
+ /// Attention into chunk partials (`stride` a row and head; a split call's sub-chunks), then the ordered merge.
+ pub fn attend(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stride: u32, slots: usize, q: u64, kv: Cache, tab: u64, part_o: u64, part_ml: u64, sink: u64, gate: u64, out: u64) !void {
+-    if (slotsFor(l, r.last_pos + 1) > stride) return error.Inkling2Partials;
++    const last = if (r.decode) null else r.prompt_last_pos;
++    const z = slotsFor(l, (last orelse r.last_pos) + 1);
++    if (z > stride) return error.Inkling2Partials;
+     const scale: f32 = 1.0 / @sqrt(@as(f32, head_dim));
+     const pipeline = kv.format == .fp8 and !r.decode and r.rows >= 64;
+-    if (r.sliding_prompt and l.window != 0 and r.streams == 1) {
++    const sliding = l.window != 0 and r.sliding_prompt and k.attn_slide != null;
++    const prompt = r.streams == 1 and (sliding or (l.window == 0 and !split(r, stride, slots)));
++    const eligible = pipeline and prompt and r.relative != null;
++    const fused = eligible and r.rows > 128 and r.heads / r.kv_heads >= 3 and k.fused_score != null;
++    const variant = if (fused) k.fused_score else if (eligible) k.score else null;
++    const variant_shared: u32 = if (fused) fused_shared else pipeline_shared;
++    const bias_input = if (fused) r.relative.?.state else tab;
++    if (!fused) if (r.relative) |rel| try relTable(k, s, r, rel.state, rel.projection, tab);
++    if (sliding and r.streams == 1) {
+         if (k.attn_slide) |slide| {
+             const fp8 = kv.format == .fp8;
+             var p: cuda.Args = .{};
+-            for ([_]u64{ q, kv.k, kv.v, tab, r.segs, sink, gate, out }) |v| p.add(v);
++            for ([_]u64{ q, kv.k, kv.v, bias_input, r.segs, sink, gate, out }) |v| p.add(v);
+             for ([_]u32{ r.heads, r.kv_heads, l.ring, l.window, l.chunk }) |v| p.add(int(v));
+             p.add(scale);
+-            if (pipeline) if (k.attn_slide_pipeline) |f| {
+-                const blocks = std.math.divCeil(u32, r.rows * (r.heads / r.kv_heads), prompt_pairs) catch unreachable;
+-                return goShared(f, s, .{ .x = blocks, .y = r.kv_heads }, prompt_threads, pipeline_shared, &p);
+-            };
+             const blocks = std.math.divCeil(u32, r.rows * (r.heads / r.kv_heads), prompt_pairs) catch unreachable;
++            const grid: cuda.Dim3 = .{ .x = blocks, .y = r.kv_heads };
++            if (variant) |v| {
++                p.add(r.relative.?.projection);
++                return goShared(v.sliding.?, s, grid, prompt_threads, variant_shared, &p);
++            }
++            if (pipeline) if (k.attn_slide_pipeline) |f| {
++                return goShared(f, s, grid, prompt_threads, pipeline_shared, &p);
++            };
+             return goShared(slide[@intFromBool(fp8)], s, .{ .x = blocks, .y = r.kv_heads }, prompt_threads, if (fp8) prompt_shared_fp8 else prompt_shared, &p);
+         }
+     }
+@@ -295,15 +356,21 @@ pub fn attend(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stride: u32,
+         try chunkAttention(k, s, r, kv, slots_rh, &a);
+     } else if (r.streams == 1) { // one stream's rows: 128 pairs a block share each K/V tile, the fold's bits
+         var p: cuda.Args = .{};
+-        for ([_]u64{ q, kv.k, kv.v, tab, r.segs, part_o, part_ml }) |v| p.add(v);
++        for ([_]u64{ q, kv.k, kv.v, bias_input, r.segs, part_o, part_ml }) |v| p.add(v);
+         for ([_]u32{ r.heads, r.kv_heads, l.ring, l.chunk, 0, stride }) |v| p.add(int(v));
+         p.add(scale);
+         const fast = if (pipeline) k.attn_prompt_pipeline else null;
+         const blocks = std.math.divCeil(u32, r.rows * (r.heads / r.kv_heads), prompt_pairs) catch unreachable;
+         const fp8 = kv.format == .fp8;
+-        const f = fast orelse if (fp8) k.attn_prompt_fp8 else k.attn_prompt;
+-        const shared: u32 = if (fast != null) pipeline_shared else if (fp8) prompt_shared_fp8 else prompt_shared;
+-        try goShared(f, s, .{ .x = blocks, .y = r.kv_heads, .z = stride }, prompt_threads, shared, &p);
++        const grid: cuda.Dim3 = .{ .x = blocks, .y = r.kv_heads, .z = if (k.trim_prompt_grid and last != null) z else stride };
++        if (variant) |v| {
++            p.add(r.relative.?.projection);
++            try goShared(v.global, s, grid, prompt_threads, variant_shared, &p);
++        } else {
++            const f = fast orelse if (fp8) k.attn_prompt_fp8 else k.attn_prompt;
++            const shared: u32 = if (fast != null) pipeline_shared else if (fp8) prompt_shared_fp8 else prompt_shared;
++            try goShared(f, s, grid, prompt_threads, shared, &p);
++        }
+     } else { // a block a chunk, its sub-chunks folded in order
+         for ([_]u32{ r.heads, r.kv_heads, l.ring, l.chunk, 0, stride }) |v| a.add(int(v));
+         a.add(scale);
+diff --git a/zig/src/families/inkling2/kernels_test.zig b/zig/src/families/inkling2/kernels_test.zig
+index 8064790fee..ebf8382e2b 100644
+--- a/zig/src/families/inkling2/kernels_test.zig
++++ b/zig/src/families/inkling2/kernels_test.zig
+@@ -61,7 +61,7 @@ test "inkling2 kernels: one decode row at 1M splits 64 chunks into sub-chunks fo
+             return .{ .d = drv, .handle = @ptrFromInt(i) };
+         }
+     };
+-    const kern: k.Kernels = .{
++    var kern: k.Kernels = .{
+         .mod = .{ .d = &d, .handle = null },
+         .pmod = .{ .d = &d, .handle = null },
+         .prep = fun.of(&d, 1),
+@@ -131,6 +131,25 @@ test "inkling2 kernels: one decode row at 1M splits 64 chunks into sub-chunks fo
+     try k.attend(&kern, s, decode, l, 64, all, 0, .{ .k = 0, .v = 0 }, 0, 0, 0, 0, 0, 0);
+     try t.expectEqual(launches + 2, Fake.count);
+     try t.expectEqual([3]u32{ 0, 0, 0 }, Fake.grids[8]);
++    kern.fused_score = .{ .global = fun.of(&d, 8), .sliding = null };
++    kern.trim_prompt_grid = true;
++    prompt.prompt_last_pos = 16384;
++    prompt.relative = .{ .state = 16, .projection = 32 };
++    Fake.count = 0;
++    try k.attend(&kern, s, prompt, l, 64, 0, 0, fp8, 0, 0, 0, 0, 0, 0);
++    try t.expectEqual(@as(usize, 2), Fake.count); // fused attention and merge
++    try t.expectEqual([3]u32{ 96, 4, 2 }, Fake.grids[7]);
++    try t.expectEqual(@as(u32, k.prompt_threads), Fake.blocks[7]);
++
++    prompt.rows = 128;
++    Fake.count = 0;
++    try k.attend(&kern, s, prompt, l, 64, 0, 0, fp8, 0, 0, 0, 0, 0, 0);
++    try t.expectEqual(@as(usize, 3), Fake.count); // small rows still materialise their bias
++    try t.expectEqual([3]u32{ 128 * 24, 1, 1 }, Fake.grids[1]);
++    try t.expectEqual([3]u32{ 6, 4, 2 }, Fake.grids[7]);
++
++    try k.attend(&kern, s, decode, l, 64, all, 0, fp8, 0, 0, 0, 0, 0, 0);
++    try t.expectEqual([3]u32{ 1, 4, 64 * k.subs }, Fake.grids[8]);
+     try t.expect(!k.split(.{ .rows = 65, .heads = 24, .kv_heads = 4, .pos = 0, .seg_of = 0, .segs = 0, .tiles = 0, .n_tiles = 7, .last_pos = 100 }, 1, 1 << 30));
+ }
+ 
+diff --git a/zig/src/families/inkling2/loop_round.zig b/zig/src/families/inkling2/loop_round.zig
+index 3c5388b24a..eaa2eb259b 100644
+--- a/zig/src/families/inkling2/loop_round.zig
++++ b/zig/src/families/inkling2/loop_round.zig
+@@ -41,6 +41,7 @@ pub const Shape = struct {
+     taps: bool,
+     decode: bool = false,
+     lazy_k: u8 = 0,
++    prompt_last_pos: ?u32 = null,
+ };
+ 
+ fn tileOffset(count: usize, i: usize, kind: usize) usize {
+@@ -75,11 +76,13 @@ fn shapeFor(chains: []const Chain, head0: usize, heads: usize, taps: bool, conte
+     return shape;
+ }
+ 
+-/// Stage all inputs before capture or replay. Positions and token IDs do not key a graph.
++/// Stage inputs for a prompt or decode. Only an uncaptured prompt carries its last position on the host.
+ pub fn prepare(m: *Model, s: cuda.Stream, chains: []const Chain, head0: usize, heads: usize, taps: bool) !Shape {
+     const c = m.w.c.text;
+     const groups = [2]u32{ c.local.q / c.local.kv, c.global.q / c.global.kv };
+-    const shape = try shapeFor(chains, head0, heads, taps, m.context, m.n_slots, m.promptRows(), groups);
++    var shape = try shapeFor(chains, head0, heads, taps, m.context, m.n_slots, m.promptRows(), groups);
++    if (chains.len == 1 and !chains[0].record)
++        shape.prompt_last_pos = @intCast(chains[0].position + chains[0].tokens.len - 1);
+     var ids: [prompt_rows]i32 = undefined;
+     var pos: [prompt_rows]i32 = undefined;
+     const seg_of: [prompt_rows]i32 = @splat(0);
+@@ -117,6 +120,7 @@ pub fn prepare(m: *Model, s: cuda.Stream, chains: []const Chain, head0: usize, h
+ pub fn prepareDecode(m: *Model, s: cuda.Stream, chains: []const Chain, heads: usize, taps: bool, lazy_k: u8) !Shape {
+     var shape = try prepare(m, s, chains, 0, heads, taps);
+     shape.decode = true;
++    shape.prompt_last_pos = null;
+     if (m.lazy_head) |head| {
+         const max_heads: usize = if (lazy_k == 1) 16 else @import("loop_lazy_head.zig").max_rows;
+         if (heads <= max_heads and (lazy_k <= 1 or head.cap <= 0x1p100)) shape.lazy_k = lazy_k;
+@@ -259,10 +263,16 @@ pub fn executePrompt(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, image
+                 .sliding_prompt = lw.attn.exl3 != null and shape.count == 1 and !part.record and
+                     part.rows >= attention.sliding_prompt_min_rows,
+                 .decode = shape.decode and m.w.c.exl3,
++                .prompt_last_pos = shape.prompt_last_pos,
++                .relative = if (shape.prompt_last_pos != null and lw.attn.exl3 != null)
++                    .{ .state = m.s.rel_prepared, .projection = lw.attn.rel_proj }
++                else
++                    null,
+             };
+             const cache = m.cacheOf(visit.cache_slot);
+             try attention.prep(&k.attn, s, r, geometry, prep, .{ m.s.q_raw + q_off, m.s.k_conv + kv_off, m.s.v_conv + kv_off, m.s.rel_raw + rel_off }, .{ lw.attn.q_scale, lw.attn.rel_scale }, m.s.q_prepared, m.s.rel_prepared, cache);
+-            try attention.relTable(&k.attn, s, r, m.s.rel_prepared, lw.attn.rel_proj, m.s.rel_table);
++            if (r.relative == null)
++                try attention.relTable(&k.attn, s, r, m.s.rel_prepared, lw.attn.rel_proj, m.s.rel_table);
+             try attention.attend(&k.attn, s, r, geometry, stride, part_capacity, m.s.q_prepared, cache, m.s.rel_table, m.s.part_o, m.s.part_ml, m.s.sink + head_off, m.s.gate + q_off, m.s.attn_heads + q_off);
+         }
+         if (lw.attn.exl3) |a|
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index dc689f7a49..8933be56f0 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -335,7 +335,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_GLM_INDEX_CUDA", .scope = .glm, .kind = .word, .words = &.{ "1", "0", "scores" }, .forms = "1 (both kernels), 0 (neither) or scores (scores only; unset or blank is both)" },
+     .{ .name = "TF_GLM_KV_HOST_GIB", .scope = .glm, .kind = .real, .forms = "a finite GiB amount of at least 0 (unset or blank uses one full window and 16 rows a page)" },
+     .{ .name = "TF_GLM_INDEX_SPLIT", .scope = .glm, .kind = .u32, .forms = "a whole prompt position from 0 to 4294967295 (split from that position; 0 never splits; default 2048)" },
+-};
++} ++ @import("environment_inkling2_prompt.zig").rules;
+ 
+ /// An alias the server refuses at `version` (semantic versions; a pre-release is before its release), else null.
+ pub fn retired(name: []const u8, version: []const u8) ?Rule {
+diff --git a/zig/src/platform/environment_inkling2_prompt.zig b/zig/src/platform/environment_inkling2_prompt.zig
+new file mode 100644
+index 0000000000..b93922e1ca
+--- /dev/null
++++ b/zig/src/platform/environment_inkling2_prompt.zig
+@@ -0,0 +1,10 @@
++//! Inkling 2 Mini CUDA prompt attention settings.
++const Rule = @import("environment.zig").Rule;
++
++pub const rules = [_]Rule{
++    .{ .name = "TF_INKLING2_PROMPT_REL_BIAS", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1 on sm_120; compute the relative bias inside Mini FP8 prompt attention)" },
++    .{ .name = "TF_INKLING2_REL_TABLE_TILED", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0 on sm_120; tile the Mini relative-bias table producer)" },
++    .{ .name = "TF_INKLING2_PROMPT_GRID_TRIM", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1 on sm_120; bound the global Mini prompt grid by live chunks)" },
++    .{ .name = "TF_INKLING2_PROMPT_FP8_QK", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; use lossy FP8 QK in Mini prompt attention)" },
++    .{ .name = "TF_INKLING2_PROMPT_FP8_WIDEN", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; use native paired BF16 widening in Mini FP8 prompt attention)" },
++};
+diff --git a/zig/src/platform/environment_test.zig b/zig/src/platform/environment_test.zig
+index bbc3ffd722..69f20f29ab 100644
+--- a/zig/src/platform/environment_test.zig
++++ b/zig/src/platform/environment_test.zig
+@@ -82,6 +82,11 @@ const valid = [_]Case{
+     .{ .name = "TF_INKLING2_HOST_EMBED", .raw = "0", .n = 0 },
+     .{ .name = "TF_INKLING2_HOST_EMBED", .raw = "1", .n = 1 },
+     .{ .name = "TF_INKLING2_PREFILL_SLIDE", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_PROMPT_REL_BIAS", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_REL_TABLE_TILED", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_PROMPT_GRID_TRIM", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_PROMPT_FP8_QK", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_PROMPT_FP8_WIDEN", .raw = "1", .n = 1 },
+     .{ .name = "TF_INKLING2_PREFILL_PROJECTIONS", .raw = "1", .n = 1 },
+     .{ .name = "TF_INKLING2_PREFILL_EXPERTS", .raw = "1", .n = 1 },
+     .{ .name = "TF_INKLING2_VERIFY_GRAPHS", .raw = "1", .n = 1 },
+diff --git a/zig/tests/cuda/contract_inkling2_attn.zig b/zig/tests/cuda/contract_inkling2_attn.zig
+index 2b121a89aa..c14615b999 100644
+--- a/zig/tests/cuda/contract_inkling2_attn.zig
++++ b/zig/tests/cuda/contract_inkling2_attn.zig
+@@ -16,6 +16,7 @@ pub const Set = struct {
+     slide_attns: [2]rows.Attn = undefined,
+     fp8_prefetch: [2]rows.Attn = undefined,
+     paged_attns: [7]rows.Attn = undefined,
++    fused_attns: [2]?rows.Attn = @splat(null),
+     preps: [4]prep.Prep = undefined,
+     tables: [2]prep.Table = undefined,
+ 
+@@ -48,6 +49,17 @@ pub const Set = struct {
+         };
+         set.loaded = true;
+         errdefer set.deinit();
++        if (try gpu.d.currentCapability() >= 120 and set.k.attn_slide != null) {
++            try set.k.enableFusedPrompt(false, false);
++            for (&set.fused_attns, [_]rows.Path{ .sliding_prompt, .prompt }) |*x, path| x.* = .{
++                .rig = .{ .gpu = gpu, .s = s },
++                .k = &set.k,
++                .path = path,
++                .fp8 = true,
++                .paged = path == .prompt,
++                .fused_bias = true,
++            };
++        }
+         for (set.preps[0..2]) |*x| try list.append(a, x.kernel());
+         try list.append(a, set.tables[0].kernel());
+         for (set.attns[0..4]) |*x| try list.append(a, x.kernel());
+@@ -56,6 +68,7 @@ pub const Set = struct {
+         for (&set.fp8_prefetch) |*x| try list.append(a, x.kernel());
+         try list.append(a, set.preps[3].kernel());
+         for (&set.paged_attns) |*x| try list.append(a, x.kernel());
++        for (&set.fused_attns) |*x| if (x.*) |*a_fused| try list.append(a, a_fused.kernel());
+         try list.append(a, set.preps[2].kernel());
+         try list.append(a, set.tables[1].kernel());
+         for (set.attns[4..]) |*x| try list.append(a, x.kernel());
+@@ -70,6 +83,7 @@ pub const Set = struct {
+         for (&set.paged_attns) |*x| x.deinit();
+         for (&set.preps) |*x| x.deinit();
+         for (&set.tables) |*x| x.deinit();
++        for (&set.fused_attns) |*x| if (x.*) |*a_fused| a_fused.deinit();
+         set.k.unload();
+         set.loaded = false;
+     }
+diff --git a/zig/tests/cuda/contract_inkling2_attn_rows.zig b/zig/tests/cuda/contract_inkling2_attn_rows.zig
+index affb53d3b5..ac2b0bef02 100644
+--- a/zig/tests/cuda/contract_inkling2_attn_rows.zig
++++ b/zig/tests/cuda/contract_inkling2_attn_rows.zig
+@@ -57,6 +57,14 @@ const sliding_prompt_shapes = [_]c.Shape{
+     .{ .rows = 129, .n = n_out, .k = 1373 },
+     .{ .rows = 257, .n = n_out, .k = 3105 },
+ };
++const fused_global_shapes = [_]c.Shape{
++    .{ .rows = 129, .n = n_out, .k = 129 },
++    .{ .rows = 257, .n = n_out, .k = 2048 },
++};
++const fused_slide_shapes = [_]c.Shape{
++    .{ .rows = 129, .n = n_out, .k = 1373 },
++    .{ .rows = 257, .n = n_out, .k = 3105 },
++};
+ const fold_shapes = [_]c.Shape{ .{ .rows = 16, .n = n_out, .k = 20000 }, .{ .rows = 1, .n = n_out, .k = 1048576 }, .{ .rows = 128, .n = n_out, .k = 300000 }, .{ .rows = 70, .n = n_out, .k = 16390 }, .{ .rows = 2, .n = n_out, .k = 1048576 } };
+ const split_shapes = [_]c.Shape{ .{ .rows = 16, .n = n_out, .k = 20000 }, .{ .rows = 1, .n = n_out, .k = 1048576 }, .{ .rows = 8, .n = n_out, .k = 1048576 }, .{ .rows = 64, .n = n_out, .k = 70000 }, .{ .rows = 33, .n = n_out, .k = 1030 } };
+ const prompt_shapes = [_]c.Shape{ .{ .rows = 130, .n = n_out, .k = 20000 }, .{ .rows = 1, .n = n_out, .k = 1048576 }, .{ .rows = 2048, .n = n_out, .k = 2048 }, .{ .rows = 2048, .n = n_out, .k = 18432 }, .{ .rows = 256, .n = n_out, .k = 1048576 } };
+@@ -114,6 +122,7 @@ pub const Attn = struct {
+     fp8: bool = false,
+     prefetch: bool = false,
+     paged: bool = false,
++    fused_bias: bool = false,
+     shape: c.Shape = undefined,
+     fill: g.Fill = .random,
+     layer: K.Layer = undefined,
+@@ -130,7 +139,7 @@ pub const Attn = struct {
+     tol: []f64 = &.{},
+     dev: Dev = .{},
+ 
+-    const Dev = struct { q: u64 = 0, q_run: u64 = 0, kc: u64 = 0, vc: u64 = 0, tab: u64 = 0, tab_run: u64 = 0, sink: u64 = 0, sink_run: u64 = 0, gate: u64 = 0, pos: u64 = 0, seg_of: u64 = 0, segs: u64 = 0, tiles: u64 = 0, po: u64 = 0, pml: u64 = 0, out: u64 = 0, base: u64 = 0 };
++    const Dev = struct { q: u64 = 0, q_run: u64 = 0, kc: u64 = 0, vc: u64 = 0, tab: u64 = 0, tab_run: u64 = 0, rel: u64 = 0, proj: u64 = 0, sink: u64 = 0, sink_run: u64 = 0, gate: u64 = 0, pos: u64 = 0, seg_of: u64 = 0, segs: u64 = 0, tiles: u64 = 0, po: u64 = 0, pml: u64 = 0, out: u64 = 0, base: u64 = 0 };
+ 
+     pub fn deinit(self: *Attn) void {
+         self.free();
+@@ -194,6 +203,11 @@ pub const Attn = struct {
+             s.tiles = @splat(.{});
+             s.replaces = null;
+         }
++        if (self.fused_bias) {
++            s.name = if (self.paged) "inkling2 attn fused relative paged global" else "inkling2 attn fused relative sliding";
++            s.served = if (self.paged) &fused_global_shapes else &fused_slide_shapes;
++            s.replaces = if (self.paged) "inkling2 attn paged FP8 prompt" else slide_prompt_fp8_name;
++        }
+         return .{ .spec = s, .ctx = self, .vt = &vt, .control = if (self.plant == .none) null else .shapes };
+     }
+ 
+@@ -208,7 +222,13 @@ pub const Attn = struct {
+     }
+ 
+     /// Two streams for decode windows (2..128 rows; the second at half the context), else one; prompt: one.
+-    pub fn prepare(self: *Attn, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
++    pub fn prepare(self: *Attn, requested: c.Shape, fill: g.Fill, seed: u64) !bool {
++        var shape = requested;
++        if (self.fused_bias and shape.rows < 129) {
++            // The generic gates request small probes; append rows so the probe still exercises fused attention.
++            shape.k += 129 - shape.rows;
++            shape.rows = 129;
++        }
+         if (shape.n != n_out or shape.rows == 0 or shape.k < shape.rows) return false;
+         if (self.path == .split and shape.rows > K.split_rows) return false;
+         self.free();
+@@ -265,7 +285,7 @@ pub const Attn = struct {
+         d.po = try self.rig.scratch(parts * D * 4);
+         d.pml = try self.rig.scratch(parts * 8);
+         d.out = try self.rig.output(rows * n_out * 2);
+-        if (!self.paged and (self.prefetch or self.path == .split or self.path == .prompt))
++        if (self.fused_bias or (!self.paged and (self.prefetch or self.path == .split or self.path == .prompt)))
+             d.base = try self.rig.scratch(rows * n_out * 2);
+         return true;
+     }
+@@ -344,12 +364,17 @@ pub const Attn = struct {
+             for (self.vc[slot * D ..][0..D], x, 0..) |*o, v, dd| o.* = ref.bits(if (stress) periodic(slot % ring, if (self.fp8) 0 else col0 + dd, if (self.fp8) 1 else 8) else v * inv);
+         }
+         var proj: [ref.d_rel * ref.extent]f64 = undefined;
+-        for (&proj) |*p| p.* = ref.rn(rng.floatNorm(f64) * 0.5);
++        for (&proj) |*p| p.* = if (self.fused_bias) dyadic(rng) else ref.rn(rng.floatNorm(f64) * 0.5);
++        const state: []u16 = if (self.fused_bias) try a.alloc(u16, rows * heads * ref.d_rel) else &.{};
++        defer a.free(state);
+         var rel: [ref.d_rel]f64 = undefined;
+         for (0..rows * heads) |rh| {
+             for (&rel) |*v| v.* = rng.floatNorm(f64);
+             const f = ref.clipFactor(&rel, ref.rel_clip);
+-            for (&rel) |*v| v.* = ref.rn(v.* * f);
++            for (&rel, 0..) |*v, j| {
++                v.* = if (!self.fused_bias) ref.rn(v.* * f) else if (stress) 0 else dyadic(rng);
++                if (self.fused_bias) state[rh * ref.d_rel + j] = ref.bits(v.*);
++            }
+             for (self.tab[rh * ref.extent ..][0..ref.extent], 0..) |*o, dd| {
+                 var acc: f64 = 0;
+                 for (rel, 0..) |rv, j| acc += rv * proj[j * ref.extent + dd];
+@@ -358,6 +383,17 @@ pub const Attn = struct {
+             self.sink[rh] = if (stress) 0xff80 else ref.bits(8 + 16 * rng.float(f64));
+             for (self.gate[rh * D ..][0..D]) |*o| o.* = ref.bits(if (stress) 32 else rng.floatNorm(f64) * 2);
+         }
++        if (self.fused_bias) {
++            var words: [ref.d_rel * ref.extent]u16 = undefined;
++            for (&words, proj) |*w, v| w.* = ref.bits(v);
++            self.dev.proj = try self.rig.input(std.mem.sliceAsBytes(&words));
++            self.dev.rel = try self.rig.input(std.mem.sliceAsBytes(state));
++        }
++    }
++
++    // The 16 products sum exactly in FP32 in both the serial and MMA accumulators.
++    fn dyadic(rng: std.Random) f64 {
++        return @as(f64, @floatFromInt(@as(i16, rng.intRangeAtMost(u8, 0, 16)) - 8)) / 8;
+     }
+ 
+     /// NaN q, a +inf sink, both gate infinities, +inf in a key and +inf, -inf in values every row of stream 0 sees.
+@@ -415,10 +451,11 @@ pub const Attn = struct {
+     }
+ 
+     /// kernels.attend as the forward calls it; `path` picks its branch through `streams` and the partial room.
+-    fn launch(self: *Attn, path: Path, q: u64, tab: u64, sink: u64, out: u64, prefetch: bool) !void {
++    fn launch(self: *Attn, path: Path, q: u64, tab: u64, sink: u64, out: u64, prefetch: bool, fused_bias: bool) !void {
+         const d = self.dev;
+         var r: K.Rows = .{ .rows = @intCast(self.shape.rows), .heads = heads, .kv_heads = kv, .pos = d.pos, .seg_of = d.seg_of, .segs = d.segs, .tiles = d.tiles, .n_tiles = self.n_tiles, .last_pos = @intCast(self.shape.k - 1), .streams = @intCast(self.streams) };
+         r.decode = prefetch;
++        if (fused_bias) r.relative = .{ .state = d.rel, .projection = d.proj };
+         const stride = K.slotsFor(self.layer, self.shape.k);
+         var slots: usize = 0; // no partial room for sub-chunks: global calls take the fold or the prompt kernel
+         switch (path) {
+@@ -433,14 +470,14 @@ pub const Attn = struct {
+     }
+ 
+     pub fn run(self: *Attn) !void {
+-        try self.launch(self.path, self.dev.q_run, self.dev.tab_run, self.dev.sink_run, self.dev.out, self.prefetch);
++        try self.launch(self.path, self.dev.q_run, self.dev.tab_run, self.dev.sink_run, self.dev.out, self.prefetch, self.fused_bias);
+         try self.rig.s.synchronize();
+     }
+ 
+     /// The reference launch on the identical inputs: synchronous chunks for prefetch, fold for split and prompt.
+     pub fn replaced(self: *Attn) ![]const u8 {
+-        const path = if (self.prefetch) self.path else .fold;
+-        try self.launch(path, self.dev.q, self.dev.tab, self.dev.sink, self.dev.base, false);
++        const path = if (self.prefetch or self.fused_bias) self.path else .fold;
++        try self.launch(path, self.dev.q, self.dev.tab, self.dev.sink, self.dev.base, false, false);
+         return self.rig.bytes(self.dev.base, self.count() * 2);
+     }
+ 
+diff --git a/zig/tests/cuda/inkling2_mini_exl3_main.zig b/zig/tests/cuda/inkling2_mini_exl3_main.zig
+index a20a3678d1..452f191e2a 100644
+--- a/zig/tests/cuda/inkling2_mini_exl3_main.zig
++++ b/zig/tests/cuda/inkling2_mini_exl3_main.zig
+@@ -29,7 +29,9 @@ pub fn main(init: std.process.Init) !void {
+     if (args.len == 2 and std.mem.eql(u8, args[1], "inkling2-mini-paged-contract"))
+         return pagedContract(gpu);
+     if (args.len == 2 and std.mem.eql(u8, args[1], "inkling2-mini-slide-contract"))
+-        return slideContract(gpu);
++        return promptContract(gpu, false);
++    if (args.len == 2 and std.mem.eql(u8, args[1], "inkling2-mini-fused-bias-contract"))
++        return promptContract(gpu, true);
+     if (args.len == 2 and std.mem.eql(u8, args[1], "inkling2-mini-head-contract"))
+         return headContract(gpu);
+     if (args.len == 4 and std.mem.eql(u8, args[1], "inkling2-mini-exl3-teacher"))
+@@ -143,7 +145,7 @@ fn cacheContract(gpu: check.Gpu) !void {
+     try check.expect(tally.kernels == 6 and tally.problems() == 0, "Mini FP8 KV contract", .{});
+ }
+ 
+-fn slideContract(gpu: check.Gpu) !void {
++fn promptContract(gpu: check.Gpu, fused: bool) !void {
+     var stream = try cuda.Stream.init(gpu.d, false);
+     defer stream.deinit();
+     var kernels: std.ArrayList(gates.Kernel) = .empty;
+@@ -152,11 +154,13 @@ fn slideContract(gpu: check.Gpu) !void {
+     try set.init(gpu, stream, gpu.gpa, &kernels);
+     defer set.deinit();
+     const rows = @import("contract_inkling2_attn_rows.zig");
+-    @import("contract_after.zig").keep(&kernels, &.{ rows.slide_prompt_name, rows.slide_prompt_fp8_name });
++    const names: []const []const u8 = if (fused) &.{"inkling2 attn fused relative"} else &.{ rows.slide_prompt_name, rows.slide_prompt_fp8_name };
++    @import("contract_after.zig").keep(&kernels, names);
+     var tally: gates.Tally = .{};
+     try gates.runAll(gpu.gpa, kernels.items, 0x6b63, &tally);
+-    std.debug.print("MINI SLIDING PROMPT CONTRACT {d}/{d} kernels, {d} problems\n", .{ tally.passed, tally.kernels, tally.problems() });
+-    try check.expect(tally.kernels == 2 and tally.problems() == 0, "Mini sliding prompt contract", .{});
++    const title = if (fused) "FUSED RELATIVE BIAS" else "SLIDING PROMPT";
++    std.debug.print("MINI {s} CONTRACT {d}/{d} kernels, {d} problems\n", .{ title, tally.passed, tally.kernels, tally.problems() });
++    try check.expect(tally.kernels == 2 and tally.problems() == 0, "Mini prompt contract", .{});
+ }
+ 
+ fn pagedContract(gpu: check.Gpu) !void {
+-- 
+2.56.1
+
