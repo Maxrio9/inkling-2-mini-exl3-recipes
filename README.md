@@ -2,7 +2,14 @@
 
 Run **Inkling 2 Mini** (Thinking Machines' looped MoE reasoning + vision model) locally on NVIDIA GPUs through an OpenAI-compatible API — including **16 GB and 24 GB consumer cards**, **32 GB workstations**, and **DGX Spark**.
 
-This repository pairs [Maxrio's EXL3 weights](https://huggingface.co/Maxrio/Inkling-2-Mini-exl3) (`3.3bpw` / `4.0bpw`) with [Inco AI's DFlash2 speculative drafter](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) ([FP8 Blackwell package](https://huggingface.co/Maxrio/Inkling-2-Mini-DFlash2-FP8)) on the TensorFold [`inkling2-mini-exl3-v3`](https://github.com/Maxrio9/TensorFold/releases/tag/inkling2-mini-exl3-v3) engine release.
+This repository pairs [Maxrio's EXL3 weights](https://huggingface.co/Maxrio/Inkling-2-Mini-exl3) (`3.3bpw` / `4.0bpw`) with [Inco AI's DFlash2 speculative drafter](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) ([FP8 Blackwell package](https://huggingface.co/Maxrio/Inkling-2-Mini-DFlash2-FP8)) on the TensorFold [`inkling2-mini-exl3-v4`](https://github.com/Maxrio9/TensorFold/releases/tag/inkling2-mini-exl3-v4) engine release.
+
+### Highlights in v4
+
+- **Much faster prompt reading:** cold prefill **+65–70% on DGX Spark** (8K `2,016 → 3,425 tok/s`, 128K `1,542 → 2,541`) and **+49–51% on RTX PRO 4500** (8K `4,630 → 7,013 tok/s`) versus v3.
+- **Multi-stream decode up to +74%:** RTX PRO 4500 reaches **~520 tok/s** aggregate at 16 streams (v3 ~300) and **134 / 173 tok/s** single-stream prose / code; DGX Spark **224 tok/s** at 16 streams (v3 166).
+- **Up to 64 streams** with `-- --parallel 64` (was 16): DGX Spark serves **~418 tok/s** aggregate at 64 streams.
+- **Same card capacities** as v3 on every preset; KL, greedy-parity and long-context needle checks pass.
 
 ### Highlights in v3
 
@@ -22,7 +29,7 @@ cd inkling-2-mini-exl3-recipes
 ./start.sh
 ```
 
-`./start.sh` detects your GPU, display session, and free VRAM, downloads and SHA-256 verifies the matching v3 TensorFold release, EXL3 model branch, and DFlash2 drafter, sizes the KV pool to your card's current free memory, and serves an OpenAI-compatible API at `http://127.0.0.1:8080/v1` (check `http://127.0.0.1:8080/v1/models`).
+`./start.sh` detects your GPU, display session, and free VRAM, downloads and SHA-256 verifies the newest TensorFold release (v4), EXL3 model branch, and DFlash2 drafter, sizes the KV pool to your card's current free memory, and serves an OpenAI-compatible API at `http://127.0.0.1:8080/v1` (check `http://127.0.0.1:8080/v1/models`).
 
 Useful launcher options:
 - `./start.sh --dry-run` — preview the chosen recipe without downloading anything.
@@ -66,6 +73,26 @@ All numbers below come directly from `tensorfold-native plan` against the actual
 
 ---
 
+## Performance (v4)
+
+Every number is from release builds on the same machine with the same harness: v3 is the mean of two v3 control runs (29 Nov), v4 is the `inkling2-mini-exl3-v4` release build (30 Nov, itself bracketed by control runs). Decode: `T=0.7, top_k=20`, thinking on, 400 tokens, 2 runs per arm, aggregate tok/s. Prefill: cold, prompt cache off; RTX PRO 4500 with `--parallel 1`, DGX Spark with `--parallel 8` and a 1M window.
+
+| Sampled decode | Prose c=1 | c=4 | c=8 | c=16 | Code c=1 | c=4 | c=8 | c=16 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| RTX PRO 4500 · `3.3bpw` v3 | 115.4 | 203.8 | 261.8 | 301.5 | 150.2 | 251.4 | 271.1 | 299.3 |
+| RTX PRO 4500 · `3.3bpw` **v4** | **133.6** | **274.5** | **416.8** | **517.1** | **173.3** | **295.7** | **418.3** | **519.7** |
+| DGX Spark · `4.0bpw` v3 | 51.3 | 91.4 | 125.0 | 165.7 | 61.1 | 99.4 | 137.4 | 163.2 |
+| DGX Spark · `4.0bpw` **v4** | **55.4** | **110.7** | **160.8** | **224.0** | **66.5** | **112.6** | **165.9** | **220.3** |
+
+DGX Spark with `-- --parallel 64`: c=32 ~306–312, c=64 ~417–418 tok/s prose (~401 code) aggregate — total throughput across streams, not per-user speed.
+
+| Cold prefill | 8K | 32K | 128K |
+|---|---:|---:|---:|
+| RTX PRO 4500 · `3.3bpw` (v3 → **v4**) | 4,630 → **7,013** (+51%) | 4,374 → **6,498** (+49%) | — |
+| DGX Spark · `4.0bpw` (v3 → **v4**) | 2,016 → **3,425** (+70%) | 1,900 → **3,233** (+70%) | 1,542 → **2,541** (+65%) |
+
+Quality checks on the release: 8-prompt logits oracle vs v3 top-1 8/8 (max KL 1.6e-8 Spark, 2.6e-9 RTX PRO 4500); plain greedy decode identical to a single stream at every concurrency (DGX Spark c=8/16/64 identical incl. DFlash2, 8,192/8,192 tokens at c=64); 3 needles found at 120K and 230K tokens; `tensorfold-native plan` identical to v3 on all presets. Where it came from: the EXL3 expert kernels were limited by instruction issue (on-the-fly trellis decode and FP8 re-quantisation), not memory bandwidth; v4 removes that work, batches attention and convolutions across streams, and computes the relative bias inside prompt attention. Engine source: branch [`inkling2-mini`](https://github.com/Maxrio9/TensorFold/tree/inkling2-mini) at `0d3eea0dd7`; patch series in [`patches/tensorfold-v4/`](patches/tensorfold-v4) (v3 → v4 kernels) and [`patches/tensorfold-v4-spark/`](patches/tensorfold-v4-spark) (DGX Spark hill-climb).
+
 ## Performance (v3)
 
 ### Sampled decode at `T=0.7, top_k=20` (thinking on)
@@ -96,23 +123,6 @@ Bracket-verified cold prefill (prompt cache disabled):
 - **FP8 KV vs BF16 KV:** A 300-item paired IFBench run scored **73.00%** (FP8) vs **72.33%** (BF16) on the loose measure (+0.67 pp, 95% CI −3.67 to +5.00 — no detectable loss). Pass `-- --kv-cache bf16` if you want unquantized KV (~half the KV capacity).
 - **Host-embed parity:** **1,024/1,024** bit-identical greedy tokens against in-VRAM embeddings while freeing **884 MiB** of real `nvidia-smi` GPU memory.
 
-### v4 development branch (not yet released)
-
-The engine branch [`inkling2-mini-exl3-v4`](https://github.com/Maxrio9/TensorFold/tree/inkling2-mini-exl3-v4) adds cross-stream batched decode, fused relative bias in prompt attention, wider EXL3 expert tiles and smaller fixes on top of v3 (patch series in [`patches/tensorfold-v4/`](patches/tensorfold-v4)). `./start.sh` still installs the v3 release. Every number below is a v3 → v4 → v3 bracket on the same machine with release builds (`T=0.7, top_k=20`, thinking on, 400 tokens, 2 runs per arm; prefill cold, prompt cache off); "gain" is against the mean of the two v3 arms.
-
-| | Prose c=1 | c=4 | c=8 | c=16 | Code c=1 | c=4 | c=8 | c=16 |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **RTX PRO 4500 · `3.3bpw`, v4** | **128.5** | **249.1** | **391.3** | **501.8** | **162.5** | **259.4** | **384.5** | **492.0** |
-| gain vs v3 | +11.4% | +22.2% | +49.5% | +66.4% | +8.2% | +3.2% | +41.8% | +64.4% |
-| **DGX Spark · `4.0bpw`, v4** | **53.0** | **104.4** | **152.8** | **220.0** | **63.9** | **108.7** | **161.8** | **215.8** |
-| gain vs v3 | +3.3% | +14.2% | +22.2% | +32.8% | +4.5% | +9.4% | +17.8% | +32.2% |
-
-| Cold prefill | 8K | 32K | 128K |
-|---|---:|---:|---:|
-| RTX PRO 4500 · `3.3bpw` (v3 → **v4**) | 4,851 → **5,718** (+17.9%) | 4,385 → **5,172** (+17.9%) | — |
-| DGX Spark · `4.0bpw` (v3 → **v4**) | 2,057 → **2,163** (+5.1%) | 1,938 → **2,069** (+6.8%) | 1,564 → **1,725** (+10.3%) |
-
-Planner capacities on all 15 card presets (and the RTX 30/40 BF16-drafter variants) are unchanged from v3. KL against v3 on the 8-prompt logits oracle: top-1 8/8, max 2.5e-8 (RTX PRO 4500) and 3.8e-9 (DGX Spark).
 
 ---
 
@@ -130,7 +140,7 @@ Planner capacities on all 15 card presets (and the RTX 30/40 BF16-drafter varian
 
 ### Manual install (without `start.sh`)
 
-1. **Download and verify the engine archive** from [`inkling2-mini-exl3-v3`](https://github.com/Maxrio9/TensorFold/releases/tag/inkling2-mini-exl3-v3):
+1. **Download and verify the engine archive** from [`inkling2-mini-exl3-v4`](https://github.com/Maxrio9/TensorFold/releases/tag/inkling2-mini-exl3-v4):
    - `tensorfold-1.3.4-linux-x86_64.tar.gz` for RTX 30 (`sm_86`), RTX 40 (`sm_89`), RTX 50 & RTX PRO Blackwell (`sm_120`).
    - `tensorfold-1.3.4-linux-aarch64.tar.gz` for DGX Spark (`sm_121`).
    Verify against `SHA256SUMS`, extract, and enter the extracted directory.
@@ -150,7 +160,7 @@ Vision presets require the CUDA 13 cuBLAS runtime (`libcublasLt.so.13`). PNG dec
 
 ### Build from source
 
-Requires Zig 0.17.0 and CUDA `nvcc` 13.2+ (`13.4` recommended for Blackwell MXFP8 MMA). From [Maxrio9/TensorFold](https://github.com/Maxrio9/TensorFold) branch `inkling2-mini-exl3-v3`:
+Requires Zig 0.17.0 and CUDA `nvcc` 13.2+ (`13.4` recommended for Blackwell MXFP8 MMA). From [Maxrio9/TensorFold](https://github.com/Maxrio9/TensorFold) branch `inkling2-mini` (release `inkling2-mini-exl3-v4`):
 
 ```sh
 zig build native -Dsm=120 -Dnvcc="$(command -v nvcc)" -Doptimize=safe
@@ -226,7 +236,7 @@ Full historical measurements, ablations, and memory validation live in [data/MEA
 
 ## Credits
 
-Inkling 2 Mini is by [Thinking Machines](https://huggingface.co/thinkingmachines/Inkling-2-Mini). EXL3 weights, v3 kernel optimizations, and recipes are by [Maxrio9](https://github.com/Maxrio9). TensorFold is by [@ashhart](https://github.com/ashhart) and contributors.
+Inkling 2 Mini is by [Thinking Machines](https://huggingface.co/thinkingmachines/Inkling-2-Mini). EXL3 weights, v3/v4 kernel optimizations, and recipes are by [Maxrio9](https://github.com/Maxrio9). TensorFold is by [@ashhart](https://github.com/ashhart) and contributors.
 
 Upstream work used in this port:
 - Inco AI — DFlash2 design and Mini checkpoint ([blog](https://inco.ai/blog/dflash2/) · [checkpoint](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2))

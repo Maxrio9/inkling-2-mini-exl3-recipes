@@ -1,11 +1,12 @@
 # Changes
 
-## v4 development (`inkling2-mini-exl3-v4`, not yet released)
+## v4 (`inkling2-mini-exl3-v4`, engine branch `inkling2-mini` @ `0d3eea0dd7`)
 
-- **Cross-stream batched decode** (attention, rel table, residual convs over all streams in one launch; K/V conv fused into prep): c=16 sampled decode +64–66% on RTX PRO 4500 (302 → 502 prose, 299 → 492 code tok/s) and +32–33% on DGX Spark.
-- **Prompt attention computes the relative bias in-kernel** (no 403 MB rel table at 8K) and bounds the global grid by the live chunk; **wider MXFP8 EXL3 expert tiles**; **4096-row prompt passes** on discrete Blackwell cards when they do not shorten the planned context; **last-visit prompt trim**; **radix top-16** for DFlash2 candidates. RTX PRO 4500 8K / 32K cold prefill +17.9%; DGX Spark 8K / 32K / 128K +5.1% / +6.8% / +10.3%.
-- **Opt-in:** deterministic arithmetic (`TF_INKLING2_EXL3_GM_ORDERED=1`, `TF_INKLING2_DECODE_STABLE_ARITHMETIC=1`; greedy c=16 then matches solo exactly), hot-vocabulary draft head (`TF_INKLING2_DFLASH2_HOT`), fused 2-launch decode MoE (`TF_INKLING2_EXL3_MOE_FUSED=1`), FP16-accumulator prefill experts for RTX 30/40 (`TF_INKLING2_F16ACC=1`, unmeasured on that hardware).
-- Planner capacities unchanged on every card preset. Patch series in `patches/tensorfold-v4/`; sources and licenses in NOTICE.
+- **Prefill:** DGX Spark cold prefill +65–70% vs v3 (8K 2,016 → 3,425, 32K 1,900 → 3,233, 128K 1,542 → 2,541 tok/s); RTX PRO 4500 +49–51% (8K 4,630 → 7,013, 32K 4,374 → 6,498). The EXL3 expert kernels were instruction-issue bound (trellis decode + FP8 re-quantisation); v4 removes that work, widens expert tiles, computes relative bias inside prompt attention, adds a far-tile path for global attention and trims the last prompt visit.
+- **Decode:** cross-stream batched attention/bias/convolutions; RTX PRO 4500 c=16 ~300 → ~518 tok/s, c=1 prose 115 → 134, code 150 → 173; DGX Spark c=16 166 → 224, c=1 51 → 55 / 61 → 67.
+- **Up to 64 streams** with an explicit `--parallel` (was 16); DGX Spark c=64 ~418 tok/s aggregate.
+- **Opt-in:** deterministic arithmetic, hot-vocabulary draft head, fused decode MoE, FP16-accumulator prefill for RTX 30/40 (unmeasured there), lossy FP8 target head / FP8 QK.
+- Card presets and capacities unchanged; `./start.sh` installs v4 automatically. Patch series: `patches/tensorfold-v4/` (v3 → v4 kernels) and `patches/tensorfold-v4-spark/` (DGX Spark hill-climb on the fork line). Sources and licenses in NOTICE.
 
 ## v3 (`inkling2-mini-exl3-v3`)
 

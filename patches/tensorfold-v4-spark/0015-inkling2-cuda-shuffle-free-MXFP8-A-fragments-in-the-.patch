@@ -1,0 +1,145 @@
+From 51cec66c38d2571edfcb7ffb199a3c8314044c92 Mon Sep 17 00:00:00 2001
+From: Maxrio9 <70799635+Maxrio9@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 11:11:24 +0100
+Subject: [PATCH 15/16] inkling2 cuda: shuffle-free MXFP8 A fragments in the
+ wide prompt-expert kernels
+
+The wide gm kernels requantised each lane's decoded mul1 values to E4M3
+and then moved bytes across the quad with two shuffles and a permute per
+register to form the m16n8k32 A fragment. The decode leaves a lane the
+pairs (2t, 2t + 1) and (2t + 8, 2t + 9) of each k16 half, so the kernels
+now pack those four bytes directly and the activations follow them: the
+expert input rotation (when the wide kernels consume it) and the gate/up
+epilogue store each 32-element block with element k at byte
+16 (k / 16) + 4 (k % 8 / 2) + 2 (k % 16 / 8) + k % 2. Both operands carry
+the same permutation, so every product is unchanged; only the order of
+the k terms inside an MMA differs. Non-wide, ordered, dense and scratch
+paths keep the natural order.
+
+Measured on DGX Spark (spark2, 4.0bpw, 2048-row passes):
+- nsys 8K: gm gate/up 605.2 -> 581.7 ms, gm down 383.6 -> 366.4 ms
+- cold 8K prefill (3 reps), bracket HEAD / this / HEAD / this:
+  3,389.1 / 3,453.7 / 3,369.1 / 3,437.5 tok/s (+2.2%)
+- KL oracle vs v3: top-1 8/8, max KL 7.8e-9
+- inkling2-contract: 357 PASS / 54 FAIL, the same FAIL set as v4 (planted
+  controls and cases that already fail on v4); test-kernel-contract passes
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ zig/kernels/cuda/inkling2/exl3_prefill_gm.cuh | 38 ++++++++++++++++---
+ .../families/inkling2/loop_exl3_experts.zig   |  2 +
+ 2 files changed, 34 insertions(+), 6 deletions(-)
+
+diff --git a/zig/kernels/cuda/inkling2/exl3_prefill_gm.cuh b/zig/kernels/cuda/inkling2/exl3_prefill_gm.cuh
+index 323449d6fc..993eafbdc7 100644
+--- a/zig/kernels/cuda/inkling2/exl3_prefill_gm.cuh
++++ b/zig/kernels/cuda/inkling2/exl3_prefill_gm.cuh
+@@ -111,6 +111,17 @@ __device__ __forceinline__ int quantize_mul1_row(uint32_t lo0, uint32_t hi0, uin
+     return kMul1Scale;
+ }
+ 
++// The wide kernels' A fragment from a lane's own decoded values (activations in store_mx<true> order): rows g / g + 8
++// take their k16 halves' pairs (2t, 2t + 1) and (2t + 8, 2t + 9) as four E4M3 bytes, no shuffles.
++__device__ __forceinline__ int pack_mul1_direct(const uint32_t (&lo)[4], const uint32_t (&hi)[4], uint32_t (&a)[4]) {
++    constexpr uint32_t shift = uint32_t(127 - kMul1Scale) * 0x04000400u;
++    a[0] = uint32_t(pack_half2(lo[0], shift)) | (uint32_t(pack_half2(lo[2], shift)) << 16);
++    a[1] = uint32_t(pack_half2(lo[1], shift)) | (uint32_t(pack_half2(lo[3], shift)) << 16);
++    a[2] = uint32_t(pack_half2(hi[0], shift)) | (uint32_t(pack_half2(hi[2], shift)) << 16);
++    a[3] = uint32_t(pack_half2(hi[1], shift)) | (uint32_t(pack_half2(hi[3], shift)) << 16);
++    return kMul1Scale;
++}
++
+ __device__ __forceinline__ uint32_t quantize_mul1(const uint32_t (&lo)[4], const uint32_t (&hi)[4],
+                                                   int quad_lane, uint32_t (&a)[4]) {
+     const int scale0 = quantize_mul1_row(lo[0], lo[2], hi[0], hi[2], quad_lane, a[0], a[2]);
+@@ -118,14 +129,26 @@ __device__ __forceinline__ uint32_t quantize_mul1(const uint32_t (&lo)[4], const
+     return quad_lane == 0 ? scale0 : scale1;
+ }
+ 
++// Permuted: within each 32-element block, element k goes to byte 16 (k / 16) + 4 (k % 8 / 2) + 2 (k % 16 / 8) + k % 2,
++// the order in which the wide kernels' trellis decode leaves a quad lane's weights (see pack_mul1_direct): their MMA
++// then takes its A fragment without cross-lane shuffles. The same block permutation of both operands keeps every
++// product; only the order of the k terms inside the MMA changes.
++template <bool Permuted = false>
+ __device__ __forceinline__ void store_mx(uint8_t* data, uint8_t* scales, const float (&v)[4], int lane) {
+     float amax = HAD_SCALE * fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+ #pragma unroll
+     for (int mask = 1; mask < 8; mask *= 2) amax = fmaxf(amax, __shfl_xor_sync(WARP, amax, mask));
+     const int scale = mx_scale(amax);
+     const float inverse = HAD_SCALE * mx_inverse(scale);
+-    reinterpret_cast<uint32_t*>(data)[lane] =
+-        uint32_t(mx_pair(v[0] * inverse, v[1] * inverse)) | (uint32_t(mx_pair(v[2] * inverse, v[3] * inverse)) << 16);
++    const uint16_t lo = mx_pair(v[0] * inverse, v[1] * inverse), hi = mx_pair(v[2] * inverse, v[3] * inverse);
++    if constexpr (Permuted) {
++        const int l = lane & 7;
++        uint8_t* at = data + 32 * (lane >> 3) + 16 * (l >> 2) + 8 * (l & 1) + 2 * ((l >> 1) & 1);
++        *reinterpret_cast<uint16_t*>(at) = lo;
++        *reinterpret_cast<uint16_t*>(at + 4) = hi;
++    } else {
++        reinterpret_cast<uint32_t*>(data)[lane] = uint32_t(lo) | (uint32_t(hi) << 16);
++    }
+     if ((lane & 7) == 0) scales[lane / 8] = uint8_t(scale);
+ }
+ #endif
+@@ -138,6 +161,7 @@ struct RotArgs {
+     uint8_t* xg;
+     uint8_t* xu;
+     int stride, dtype, slots, experts, pairs;
++    int permute;  // MXFP8 rows for the wide kernels: store_mx<true>
+ };
+ 
+ struct ProjectArgs {
+@@ -301,7 +325,7 @@ __device__ __forceinline__ void mma_stage(const uint8_t* stage, const uint8_t* s
+             uint32_t lo[4], hi[4];
+             decodeAt<K2>(w + m * k2 * 4, map, lo);
+             decodeAt<K2>(w + (C::CHUNKS + m * k2) * 4, map, hi);
+-            if constexpr (Rows > BM) sfa[m] = quantize_mul1(lo, hi, t, a[m]);
++            if constexpr (Rows > BM) sfa[m] = pack_mul1_direct(lo, hi, a[m]);
+             else sfa[m] = quantize_weight(lo, hi, t, a[m]);
+         }
+ #pragma unroll
+@@ -391,7 +415,7 @@ __device__ __forceinline__ void epilogue(const ProjectArgs& a, float* ep, const
+                 fwht128(v, lane);
+                 if constexpr (MX) {
+ #if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
+-                    store_mx(a.xd + size_t(pair) * C::N + col * COLS,
++                    store_mx<(Rows > BM)>(a.xd + size_t(pair) * C::N + col * COLS,
+                              a.xd + size_t(a.pairs) * C::N + size_t(pair) * (C::N / 32) + col * 4, v, lane);
+ #endif
+                 } else {
+@@ -470,8 +494,10 @@ __device__ __forceinline__ void rotate(const RotArgs& a) {
+     fwht128(v, lane);
+     if constexpr (MX) {
+ #if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
+-        store_mx(dst + size_t(pair) * D + col * COLS,
+-                 dst + size_t(a.pairs) * D + size_t(pair) * (D / 32) + col * 4, v, lane);
++        uint8_t* data = dst + size_t(pair) * D + col * COLS;
++        uint8_t* scales = dst + size_t(a.pairs) * D + size_t(pair) * (D / 32) + col * 4;
++        if (a.permute) store_mx<true>(data, scales, v, lane);
++        else store_mx(data, scales, v, lane);
+ #endif
+     } else {
+         store_f16(dst + (size_t(pair) * D + c) * 2, v);
+diff --git a/zig/src/families/inkling2/loop_exl3_experts.zig b/zig/src/families/inkling2/loop_exl3_experts.zig
+index 92478dd145..5059292322 100644
+--- a/zig/src/families/inkling2/loop_exl3_experts.zig
++++ b/zig/src/families/inkling2/loop_exl3_experts.zig
+@@ -229,6 +229,7 @@ const RotArgs = extern struct {
+     slots: i32,
+     experts: i32,
+     pairs: i32,
++    permute: i32, // exl3_prefill_gm.cuh RotArgs.permute: the wide kernels' activation order
+ };
+ 
+ const ProjectArgs = extern struct {
+@@ -484,6 +485,7 @@ fn runGm(e: *const Kernels, gm: Gm, s: cuda.Stream, l: ex.Layer, caps: Caps, x:
+         .slots = @intCast(sc.slots),
+         .experts = @intCast(l.experts),
+         .pairs = @intCast(pairs),
++        .permute = @intFromBool(mx == null and gm.rows > Gm.tile),
+     });
+     // A CTA a (pair, matrix): a warp a 128-column chunk. Its 8-byte row loads need a stride of 4 elements.
+     if (stride % 4 != 0) return error.BadExperts;
+-- 
+2.56.1
+

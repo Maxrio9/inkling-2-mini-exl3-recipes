@@ -1,0 +1,44 @@
+From a5439b12792baba249ab9b8f72b82953d5f69dde Mon Sep 17 00:00:00 2001
+From: Maxrio9 <70799635+Maxrio9@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 08:51:33 +0100
+Subject: [PATCH 10/16] inkling2 cuda: far-tile fast path for pipelined global
+ prompt attention
+
+The prompt attention tile loop skips the per-score liveness and relative-
+bias work for tiles at least kExtent (1,024) behind a full warp's first
+row: every key is live and every bias is 0. The pipelined FP8 kernels (the
+default global path on sm_120/121) never took it. Their liveness has no
+sub-chunk bounds, and such a tile lies before every row's position, so the
+same scores result; at 128K nearly every global tile is far.
+
+Measured on DGX Spark (spark2, 4.0bpw, FP8 KV, parallel 8, 1M window),
+bracket HEAD / this / HEAD, cold prefill tok/s (2 reps):
+- 8K   3,260.6 / 3,248.2 / 3,248.3 (noise)
+- 32K  3,049.4 / 3,069.1 / 3,045.4 (+0.6%)
+- 128K 2,362.1 / 2,441.5 / 2,361.3 (+3.4%)
+- nsys 128K: tf_ink2_attn_prompt_fp8_rel 16,873.8 ms (v4) -> 14,888.1 ms
+KL oracle vs v3: top-1 8/8, max KL 1.43e-8.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ zig/kernels/cuda/inkling2/prompt_attention.cu | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/zig/kernels/cuda/inkling2/prompt_attention.cu b/zig/kernels/cuda/inkling2/prompt_attention.cu
+index c41784e832..55dd99c5e7 100644
+--- a/zig/kernels/cuda/inkling2/prompt_attention.cu
++++ b/zig/kernels/cuda/inkling2/prompt_attention.cu
+@@ -248,7 +248,9 @@ __device__ __forceinline__ void promptTile(const uint16_t* __restrict__ q, const
+                 }
+             }
+             float mx[2] = {-INFINITY, -INFINITY};
+-            if (!Pipeline && full && d0 >= kExtent) {  // every key live, every bias 0
++            // Every key live, every bias 0. Pipeline tiles check no sub-chunk bounds, and a tile at least kExtent behind the
++            // warp's first row lies before every row's position, so the same holds for them (most global tiles at 128K).
++            if (full && d0 >= kExtent) {
+                 for (int j = 0; j < 8; ++j) {
+                     for (int e = 0; e < 4; ++e) {
+                         const int i = e >> 1;
+-- 
+2.56.1
+

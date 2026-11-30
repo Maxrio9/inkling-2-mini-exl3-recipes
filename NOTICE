@@ -37,7 +37,7 @@ DFlash2 drafter
   DFlash2 builds on DFlash by z-lab (https://github.com/z-lab/dflash), MIT License,
   Copyright (c) 2026 Z Lab.
 
-Engine patch series (patches/tensorfold-v3/, patches/tensorfold-v4/)
+Engine patch series (patches/tensorfold-v3/, patches/tensorfold-v4/, patches/tensorfold-v4-spark/)
   Patches against the Maxrio9 TensorFold fork, under the engine's licenses (Apache License, Version
   2.0; code written before TensorFold 0.6.0 keeps its MIT notice). The v4 series adapts ideas from:
   - MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold patches 0020, 0023, 0024, 0027, 0028, 0029, 0030

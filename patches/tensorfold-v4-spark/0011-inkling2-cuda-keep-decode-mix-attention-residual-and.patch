@@ -1,0 +1,160 @@
+From 6bf8f4125b3e3dddf520f0e69c0bb78e2ffb973a Mon Sep 17 00:00:00 2001
+From: Maxrio9 <70799635+Maxrio9@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 09:16:38 +0100
+Subject: [PATCH 11/16] inkling2 cuda: keep decode mix, attention-residual and
+ DFlash2 accumulators in registers
+
+Three decode kernels kept per-thread arrays in local memory because a
+runtime-bounded loop indexed them: tf_ink2_mix (ss[9], v[36]: 192 B
+stack), tf_ink2_loop_ar / _broadcast (the by-value ArArgs copied to the
+stack for a.blocks[j], dots[3]: 128 B) and tf_ink2_df_attn / _batch /
+dsp_attn (o[24] behind a runtime break: 96 B). Every accumulation then
+went through L1 load/store pairs. The loops now run to constant bounds
+with runtime guards and the AR kernels take a __grid_constant__ argument;
+all three report 0 B of stack. Same operations in the same order.
+
+Measured on DGX Spark (spark2, 4.0bpw):
+- c1 --no-drafts publish (prose, bracket HEAD / this / HEAD / this):
+  41.8 / 42.5 / 41.8 / 42.5 tok/s (+1.7%)
+- deterministic mode (EXL3_GM_ORDERED=1, DECODE_STABLE_ARITHMETIC=1),
+  greedy 128 tokens, solo/c4/c16, plain and drafted: 5,632/5,632 tokens
+  identical to HEAD across 44 streams
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ zig/kernels/cuda/inkling2/dspark.cu    | 27 +++++++++++++++-----------
+ zig/kernels/cuda/inkling2/loop_math.cu | 16 +++++++++------
+ zig/kernels/cuda/inkling2/ops.cu       | 17 +++++++++++++---
+ 3 files changed, 40 insertions(+), 20 deletions(-)
+
+diff --git a/zig/kernels/cuda/inkling2/dspark.cu b/zig/kernels/cuda/inkling2/dspark.cu
+index c110ce817e..4023d056f8 100644
+--- a/zig/kernels/cuda/inkling2/dspark.cu
++++ b/zig/kernels/cuda/inkling2/dspark.cu
+@@ -199,24 +199,29 @@ __device__ __forceinline__ void ink2DraftAttn(AttnArgs a, int pos0, int window,
+             sa[qi] = al;
+         }
+         __syncthreads();
++        // Constant indices keep o[] in registers (a runtime break put it in local memory).
++#pragma unroll
+         for (int r = 0; r < kMaxQ / 2; ++r) {
+             const int qi = half * (kMaxQ / 2) + r;
+-            if (qi >= nq) break;
+-            float acc = o[r] * sa[qi];
+-            for (int kk = 0; kk < nk; ++kk) acc += sp[qi][kk] * bf(sv[kk][d]);
+-            o[r] = acc;
++            if (qi < nq) {
++                float acc = o[r] * sa[qi];
++                for (int kk = 0; kk < nk; ++kk) acc += sp[qi][kk] * bf(sv[kk][d]);
++                o[r] = acc;
++            }
+         }
+         __syncthreads();
+     }
++#pragma unroll
+     for (int r = 0; r < kMaxQ / 2; ++r) {
+         const int qi = half * (kMaxQ / 2) + r;
+-        if (qi >= nq) break;
+-        const size_t rh = static_cast<size_t>(blockIdx.x) * (chunk_stride ? chunk_stride : nqt)
+-            + (qi / g) * a.hq + j * g + qi % g;
+-        a.po[rh * kD + d] = o[r];
+-        if (d == 0) {
+-            a.pml[rh * 2] = sm[qi];
+-            a.pml[rh * 2 + 1] = sl[qi];
++        if (qi < nq) {
++            const size_t rh = static_cast<size_t>(blockIdx.x) * (chunk_stride ? chunk_stride : nqt)
++                + (qi / g) * a.hq + j * g + qi % g;
++            a.po[rh * kD + d] = o[r];
++            if (d == 0) {
++                a.pml[rh * 2] = sm[qi];
++                a.pml[rh * 2 + 1] = sl[qi];
++            }
+         }
+     }
+ }
+diff --git a/zig/kernels/cuda/inkling2/loop_math.cu b/zig/kernels/cuda/inkling2/loop_math.cu
+index 512bcdf466..0efdbb9321 100644
+--- a/zig/kernels/cuda/inkling2/loop_math.cu
++++ b/zig/kernels/cuda/inkling2/loop_math.cu
+@@ -56,7 +56,7 @@ struct ArArgs {
+ 
+ // The AR half of Small's residual mix, without its fused RMSNorm. Needed before Mini's controller, not just after it.
+ template <int Copies = 1>
+-__device__ void ar(const ArArgs a) {
++__device__ void ar(const ArArgs& a) {  // by reference: indexing a by-value copy put it in local memory
+     __shared__ float sh[32 * (1 + kMaxQueries)];
+     __shared__ float wts[kMaxQueries][kMaxBlocks + 1];
+     __shared__ float rr[kMaxBlocks + 1];
+@@ -81,12 +81,16 @@ __device__ void ar(const ArArgs a) {
+         float dots[kMaxQueries] = {0.0f, 0.0f, 0.0f};
+         for (int c = threadIdx.x; c < a.C; c += blockDim.x) {
+             const float normalized = __fmul_rn(entry(j, c), rr[j]);
+-            for (int q = 0; q < a.nq; ++q)
+-                dots[q] = __fmaf_rn(a.query[static_cast<size_t>(q) * a.C + c], normalized, dots[q]);
++            // Constant indices keep dots[] in registers.
++#pragma unroll
++            for (int q = 0; q < kMaxQueries; ++q)
++                if (q < a.nq) dots[q] = __fmaf_rn(a.query[static_cast<size_t>(q) * a.C + c], normalized, dots[q]);
+         }
+         blockSums<kMaxQueries>(dots, sh);
+         if (threadIdx.x == 0)
+-            for (int q = 0; q < a.nq; ++q) wts[q][j] = __fmul_rn(dots[q], queryScale(a.C));
++#pragma unroll
++            for (int q = 0; q < kMaxQueries; ++q)
++                if (q < a.nq) wts[q][j] = __fmul_rn(dots[q], queryScale(a.C));
+     }
+     __syncthreads();
+     if (threadIdx.x < a.nq) {
+@@ -114,12 +118,12 @@ __device__ void ar(const ArArgs a) {
+ 
+ }  // namespace ink2l
+ 
+-extern "C" __global__ void __launch_bounds__(512) tf_ink2_loop_ar(const ink2l::ArArgs a) {
++extern "C" __global__ void __launch_bounds__(512) tf_ink2_loop_ar(const __grid_constant__ ink2l::ArArgs a) {
+     ink2l::ar(a);
+ }
+ 
+ #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 1200
+-extern "C" __global__ void __launch_bounds__(512) tf_ink2_loop_ar_broadcast(const ink2l::ArArgs a) {
++extern "C" __global__ void __launch_bounds__(512) tf_ink2_loop_ar_broadcast(const __grid_constant__ ink2l::ArArgs a) {
+     ink2l::ar<3>(a);
+ }
+ #endif
+diff --git a/zig/kernels/cuda/inkling2/ops.cu b/zig/kernels/cuda/inkling2/ops.cu
+index d9f522777d..72487badf9 100644
+--- a/zig/kernels/cuda/inkling2/ops.cu
++++ b/zig/kernels/cuda/inkling2/ops.cu
+@@ -111,7 +111,13 @@ extern "C" __global__ void __launch_bounds__(512) tf_ink2_mix(const MixArgs a) {
+             __syncthreads();
+         }
+         blockSums<kMaxBlocks + 1>(ss, sh);
+-        if (threadIdx.x == 0) for (int j = 0; j < n; ++j) rr[j] = rsqrtf(ss[j] / C + 1e-6f); __syncthreads();
++        // Constant indices keep ss[] and v[] in registers (runtime-bounded loops put them in local memory).
++        if (threadIdx.x == 0) {
++#pragma unroll
++            for (int j = 0; j < kMaxBlocks + 1; ++j)
++                if (j < n) rr[j] = rsqrtf(ss[j] / C + 1e-6f);
++        }
++        __syncthreads();
+         float v[kV] = {};
+         for (int c0 = 0; c0 < C; c0 += kMixCols) {
+             mixStage(a, row, c0, sb, sp);
+@@ -131,8 +137,13 @@ extern "C" __global__ void __launch_bounds__(512) tf_ink2_mix(const MixArgs a) {
+             __syncthreads();
+         }
+         blockSums<kV>(v, sh);
+-        if (threadIdx.x == 0) for (int j = 0; j < n; ++j) for (int q = 0; q < a.nq; ++q) wts[q][j] =
+-            v[j * (1 + kMaxQueries) + 1 + q] * rsqrtf(static_cast<float>(C));
++        if (threadIdx.x == 0) {
++#pragma unroll
++            for (int j = 0; j < kMaxBlocks + 1; ++j)
++#pragma unroll
++                for (int q = 0; q < kMaxQueries; ++q)
++                    if (j < n && q < a.nq) wts[q][j] = v[j * (1 + kMaxQueries) + 1 + q] * rsqrtf(static_cast<float>(C));
++        }
+         __syncthreads();
+         if (threadIdx.x < a.nq) {
+             float* l = wts[threadIdx.x];
+-- 
+2.56.1
+
