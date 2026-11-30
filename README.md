@@ -132,7 +132,7 @@ Bracket-verified cold prefill (prompt cache disabled):
 |---|---|---|---|
 | **Host RAM embeddings** | `--host-embed` / `--no-host-embed` (`TF_INKLING2_HOST_EMBED=0\|1`) | **On** (discrete GPUs) · **Off** (unified memory) | Keeps `model.llm.embed.weight` (`883.4 MiB`) in zero-copy pinned system RAM instead of GPU VRAM. Bit-identical greedy output; ~1–3% throughput delta. Pass `-- --no-host-embed` to pin embeddings in VRAM. |
 | **LastLoop KV** | `--last-loop-kv` (`TF_INKLING2_LAST_LOOP_KV=1`) | **On** in 16 GB presets · **Off** elsewhere | Shares physical KV slots across the 3 recurrent loop passes (halving global KV: `16,896 → 8,448 B/tok` FP8) while keeping all 48 conv states pass-local. Stretches 24 GB to **707K**, 32 GB to **1.55M** (full 1M cap), and DGX Spark (`c=16`) to a **10.6M-token** KV pool. **Trade-off:** can change generated text (plain 1-row decode and 8-row drafted verification can diverge slightly at chunk boundaries because later loop passes overwrite earlier-pass KV). |
-| **16-stream concurrency** | `--parallel 16` | 1–8 per card | Unlocks up to 16 concurrent batched-DFlash2 streams (`296–301 tok/s` aggregate with default host-embed, `305–311` in-VRAM on RTX PRO 4500). Note: `c=1..8` greedy is 100% solo-identical; `c=16` greedy can show minor floating-point tie-breaks relative to solo. |
+| **More streams** | `--parallel N` (up to 64; v3 stopped at 16) | 1–8 per card | Serves more concurrent batched-DFlash2 streams from the same shared KV pool. Aggregate throughput rises while each stream gets slower: RTX PRO 4500 `~517 tok/s` at 16 streams, DGX Spark `~224` at 16 and `~418` at 64 (about 6.5 tok/s per stream). Plain greedy decode is identical to a single stream at every tested concurrency. |
 
 ---
 
