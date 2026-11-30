@@ -1,0 +1,1201 @@
+From 863b88d881907c09626c90c1031c9bd5bebb9b18 Mon Sep 17 00:00:00 2001
+From: Maxrio9 <70799635+Maxrio9@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 13:19:23 +0100
+Subject: [PATCH 3/9] inkling2 cuda: T3 wider MXFP8 expert tiles, memory-aware
+ 4096/8192-row prompt passes, balanced passes, fused gate prep
+
+Track 3 of the v4 Part-2 work.
+
+- Wider gm gate/up expert tiles (default ON on sm_120, TF_INKLING2_EXL3_GM_WIDE=0 opts out): each
+  decoded EXL3 weight tile now feeds more rows, so the trellis decode that dominated the
+  mxf8f6f4 expert kernels is paid less often per MAC (v3 decoded once per 64-row gate/up tile,
+  which is why v3's 4096-row passes only gave +1..3%).
+- Prompt passes of 2048, 4096 or 8192 rows (TF_INKLING2_PREFILL_ROWS); the default is chosen
+  from device memory: 4096 on Blackwell cards with >= 23.5 GiB, 2048 otherwise, so 16 GB tiers keep
+  their v3 planner capacity. cuda_capacity / `plan` account the chunk scratch for the chosen width.
+- Balanced passes (opt-in, TF_INKLING2_PREFILL_BALANCE=1): k = ceil(n / max) near-equal passes
+  between cache marks instead of max, max, ..., tiny tail; prefix-cache reuse verified (7,680 of
+  7,792 tokens reused across a balanced split, same next token).
+- Prompt gate preparation fused into the tiled gate-down (opt-in, TF_INKLING2_GATE_DOWN_FUSED=1).
+
+RTX PRO 4500, 3.3bpw, FP8 KV, defaults: 8K cold prefill 5,114.4 tok/s vs v3 bracket 4,729.8 /
+4,674.7 (+8.1% / +9.4%); 32K 4,635.0 vs 4,353.3 (+6.5%). KL vs v3 top-1 8/8, max 1.06e-8.
+
+Credits: wider prompt chunks from MiaAI-Lab patch 0030 and fused gate preparation from patch 0029
+(Apache-2.0; 0029/0030 contributed to MiaAI-Lab by plotarmordev, PRs #6/#7).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ zig/build/inkling2.zig                        |   2 +-
+ zig/kernels/cuda/inkling2/exl3_batch.cu       |  20 ++--
+ zig/kernels/cuda/inkling2/exl3_prefill_gm.cuh | 113 +++++++++++++-----
+ zig/kernels/cuda/inkling2/loop_gate_tiles.cuh |  84 ++++++++++++-
+ zig/kernels/cuda/inkling2/loop_math.cu        |   6 +
+ zig/src/cli/plan_device.zig                   |   3 +
+ .../contract/inkling2_experts_records.zig     |  52 ++++++++
+ zig/src/families/inkling2/cuda_capacity.zig   |  19 ++-
+ zig/src/families/inkling2/cuda_native.zig     |  10 +-
+ zig/src/families/inkling2/loop.zig            |  38 +++++-
+ zig/src/families/inkling2/loop_backend.zig    |  10 +-
+ zig/src/families/inkling2/loop_engine.zig     |  13 +-
+ .../families/inkling2/loop_exl3_experts.zig   |  36 ++++--
+ zig/src/families/inkling2/loop_math_cuda.zig  |  10 ++
+ zig/src/families/inkling2/loop_round.zig      |  29 +++--
+ zig/src/native/cuda_mini_capacity.zig         |   9 +-
+ zig/src/platform/environment.zig              |   8 +-
+ zig/src/platform/environment_test.zig         |   5 +
+ zig/tests/cuda/inkling2_mini_exl3_main.zig    |   5 +-
+ zig/tests/cuda/inkling2_mini_verify.zig       |  69 ++++++++++-
+ 20 files changed, 435 insertions(+), 106 deletions(-)
+
+diff --git a/zig/build/inkling2.zig b/zig/build/inkling2.zig
+index 3fbe3a1373..7844b173e1 100644
+--- a/zig/build/inkling2.zig
++++ b/zig/build/inkling2.zig
+@@ -20,7 +20,7 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
+         .optimize = optimize,
+         .link_libc = true,
+         .strip = strip,
+-        .imports = &.{ .{ .name = "cuda", .module = cuda }, .{ .name = "core", .module = core }, .{ .name = "inkling2", .module = family } },
++        .imports = &.{ .{ .name = "cuda", .module = cuda }, .{ .name = "core", .module = core }, .{ .name = "inkling2", .module = family }, .{ .name = "lanes", .module = lanes } },
+     }) });
+     b.step("tf-inkling2-mini-exl3-test", "Build the Mini EXL3 grouped contract and teacher-forced check tool").dependOn(&b.addInstallArtifact(exe, .{}).step);
+ }
+diff --git a/zig/kernels/cuda/inkling2/exl3_batch.cu b/zig/kernels/cuda/inkling2/exl3_batch.cu
+index eb2ab914b2..c56c71be2b 100644
+--- a/zig/kernels/cuda/inkling2/exl3_batch.cu
++++ b/zig/kernels/cuda/inkling2/exl3_batch.cu
+@@ -66,15 +66,17 @@ extern "C" __global__ void tf_ink2_exl3_rot_mxfp8(ink2_gm::RotArgs a) {
+     ink2_gm::rotate<true>(a);
+ }
+ 
+-#define INK2_GM_ENTRY(NAME, MATS, MX)                                                                  \
+-    extern "C" __global__ void __launch_bounds__(ink2_gm::THREADS, 2) NAME(ink2_gm::ProjectArgs a) {    \
+-        extern __shared__ __align__(16) uint8_t ring[];                                                 \
+-        __shared__ int members[ink2_gm::BM];                                                           \
+-        ink2_gm::project<MATS, MX>(a, ring, members);                                                   \
++#define INK2_GM_ENTRY(NAME, MATS, MX, ROWS)                                                        \
++    extern "C" __global__ void __launch_bounds__(ink2_gm::THREADS, 2) NAME(ink2_gm::ProjectArgs a) { \
++        extern __shared__ __align__(16) uint8_t ring[];                                            \
++        __shared__ int members[ROWS];                                                             \
++        ink2_gm::project<MATS, MX, ROWS>(a, ring, members);                                         \
+     }
+ 
+-INK2_GM_ENTRY(tf_ink2_exl3_gm_gateup_f16, 2, false)
+-INK2_GM_ENTRY(tf_ink2_exl3_gm_down_f16, 1, false)
+-INK2_GM_ENTRY(tf_ink2_exl3_gm_gateup_mxfp8, 2, true)
+-INK2_GM_ENTRY(tf_ink2_exl3_gm_down_mxfp8, 1, true)
++INK2_GM_ENTRY(tf_ink2_exl3_gm_gateup_f16, 2, false, ink2_gm::BM)
++INK2_GM_ENTRY(tf_ink2_exl3_gm_down_f16, 1, false, ink2_gm::BM)
++INK2_GM_ENTRY(tf_ink2_exl3_gm_gateup_mxfp8, 2, true, ink2_gm::BM)
++INK2_GM_ENTRY(tf_ink2_exl3_gm_down_mxfp8, 1, true, ink2_gm::BM)
++INK2_GM_ENTRY(tf_ink2_exl3_gm_gateup_mxfp8_wide, 2, true, 88)
++INK2_GM_ENTRY(tf_ink2_exl3_gm_down_mxfp8_wide, 1, true, 88)
+ #undef INK2_GM_ENTRY
+diff --git a/zig/kernels/cuda/inkling2/exl3_prefill_gm.cuh b/zig/kernels/cuda/inkling2/exl3_prefill_gm.cuh
+index 890397f345..47b94eff53 100644
+--- a/zig/kernels/cuda/inkling2/exl3_prefill_gm.cuh
++++ b/zig/kernels/cuda/inkling2/exl3_prefill_gm.cuh
+@@ -78,6 +78,50 @@ __device__ __forceinline__ uint32_t quantize_weight(const uint32_t (&lo)[4], con
+     return quad_lane == 0 ? scale0 : scale1;
+ }
+ 
++__device__ __forceinline__ uint32_t max_half2(uint32_t a, uint32_t b) {
++    uint32_t result;
++    asm("max.f16x2 %0, %1, %2;" : "=r"(result) : "r"(a), "r"(b));
++    return result;
++}
++
++__device__ __forceinline__ uint16_t pack_half2(uint32_t bits, uint32_t shift) {
++    uint16_t result;
++    asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(result) : "r"(bits + shift));
++    return result;
++}
++
++__device__ __forceinline__ uint32_t pack_mul1(uint32_t lo, uint32_t hi, uint32_t shift, int quad_lane) {
++    const uint32_t pairs = uint32_t(pack_half2(lo, shift)) | (uint32_t(pack_half2(hi, shift)) << 16);
++    const int source = 2 * (quad_lane & 1);
++    const uint32_t even = __shfl_sync(WARP, pairs, source, 4);
++    const uint32_t odd = __shfl_sync(WARP, pairs, source + 1, 4);
++    return quad_lane < 2 ? __byte_perm(even, odd, 0x5410) : __byte_perm(even, odd, 0x7632);
++}
++
++// All 1021 mul1 byte sums yield normal FP16 magnitudes in [0.0018157958984375, 3.453125].
++__device__ __forceinline__ int quantize_mul1_row(uint32_t lo0, uint32_t hi0, uint32_t lo1, uint32_t hi1,
++                                                int quad_lane, uint32_t& a0, uint32_t& a1) {
++    constexpr uint32_t abs = 0x7fff7fffu;
++    uint32_t max_pair = max_half2(max_half2(lo0 & abs, hi0 & abs), max_half2(lo1 & abs, hi1 & abs));
++    max_pair = max_half2(max_pair, __shfl_xor_sync(WARP, max_pair, 1));
++    max_pair = max_half2(max_pair, __shfl_xor_sync(WARP, max_pair, 2));
++    const uint32_t amax = max(max_pair & 0xffffu, max_pair >> 16);
++    // 448 = 1.75 * 2^8. Its exponent and mantissa select exactly the rounded-up E8M0 scale.
++    const int scale = (amax >> 10) + 104 + ((amax & 0x3ffu) > 0x300u);
++    // Scaling these normals up to at most 448 only raises their exponents. Neither half carries into the other.
++    const uint32_t shift = uint32_t(127 - scale) * 0x04000400u;
++    a0 = pack_mul1(lo0, hi0, shift, quad_lane);
++    a1 = pack_mul1(lo1, hi1, shift, quad_lane);
++    return scale;
++}
++
++__device__ __forceinline__ uint32_t quantize_mul1(const uint32_t (&lo)[4], const uint32_t (&hi)[4],
++                                                  int quad_lane, uint32_t (&a)[4]) {
++    const int scale0 = quantize_mul1_row(lo[0], lo[2], hi[0], hi[2], quad_lane, a[0], a[2]);
++    const int scale1 = quantize_mul1_row(lo[1], lo[3], hi[1], hi[3], quad_lane, a[1], a[3]);
++    return quad_lane == 0 ? scale0 : scale1;
++}
++
+ __device__ __forceinline__ void store_mx(uint8_t* data, uint8_t* scales, const float (&v)[4], int lane) {
+     float amax = HAD_SCALE * fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+ #pragma unroll
+@@ -173,13 +217,13 @@ __device__ __forceinline__ void decode(const uint32_t* tile, const DecodeMap& ma
+     }
+ }
+ 
+-template <int MATS, bool MX>
++template <int MATS, bool MX, int Rows>
+ struct Config {
+     // One FP16 k16 tile per stage keeps the whole 3-stage ring within two-CTA shared memory limits.
+     static constexpr int KS = MX ? 2 : 1, K = MATS == 2 ? D : I, N = MATS == 2 ? I : D;
+     static constexpr int MTL = MATS, WPM = 8 / MATS, CHUNKS = NB * 12;
+-    static constexpr int X_BYTES = MATS * BM * 32, W_BYTES = MATS * KS * CHUNKS * 16;
+-    static constexpr int STAGE = X_BYTES + W_BYTES + (MX ? MATS * BM : 0);
++    static constexpr int X_BYTES = MATS * Rows * 32, W_BYTES = MATS * KS * CHUNKS * 16;
++    static constexpr int STAGE = X_BYTES + W_BYTES + (MX ? (MATS * Rows + 15) / 16 * 16 : 0);
+     static constexpr int ER = 32, LDE = COLS + 4;
+     static constexpr int EPI = MATS * ER * LDE * sizeof(float);
+     static constexpr int SHARED = 3 * STAGE > EPI ? 3 * STAGE : EPI;
+@@ -193,18 +237,22 @@ __device__ __forceinline__ void store_f16(uint8_t* dst, const float (&v)[4]) {
+ 
+ __device__ __forceinline__ int swizzle(int row) { return (row >> 2) & 1; }
+ 
+-template <int MATS, bool MX>
+-__device__ __forceinline__ void load_stage(uint8_t* stage, int step, int col, int pair,
++template <int MATS, bool MX, int Rows>
++__device__ __forceinline__ void load_stage(uint8_t* stage, int step, int col, const int* members,
+                                           const uint8_t* x, const uint32_t* w, int k2, int pairs) {
+-    using C = Config<MATS, MX>;
++    using C = Config<MATS, MX, Rows>;
+     const int tid = threadIdx.x;
+-    if (tid < MATS * BM * 2) {
+-        const int row = (tid >> 1) % BM, chunk = tid & 1;
++    constexpr int Loaders = THREADS / MATS;
++    const int mat = tid / Loaders;
++#pragma unroll
++    for (int i = tid % Loaders; i < Rows * 2; i += Loaders) {
++        const int row = i >> 1, chunk = i & 1;
++        const int pair = members[row];
+         const uint8_t* src = x + (pair < 0 ? 0 : size_t(pair) * C::K * (MX ? 1 : 2) + 32 * step + 16 * chunk);
+-        tf_common::cp16z(stage + (tid >> 1) * 32 + 16 * (chunk ^ swizzle(row)), src, pair >= 0);
++        tf_common::cp16z(stage + (mat * Rows + row) * 32 + 16 * (chunk ^ swizzle(row)), src, pair >= 0);
+         if constexpr (MX) {
+             if (chunk == 0)
+-                stage[C::X_BYTES + C::W_BYTES + (tid >> 1)] =
++                stage[C::X_BYTES + C::W_BYTES + mat * Rows + row] =
+                     pair < 0 ? 127 : x[size_t(pairs) * C::K + size_t(pair) * (C::K / 32) + step];
+         }
+     }
+@@ -220,27 +268,28 @@ __device__ __forceinline__ void load_stage(uint8_t* stage, int step, int col, in
+     }
+ }
+ 
+-template <int MATS, bool MX>
++template <int MATS, bool MX, int Rows>
+ __device__ __forceinline__ void mma_stage(const uint8_t* stage, const DecodeMap& map, int mat, int slice,
+-                                         int n8, int lane, float (&acc)[MATS][8][4]) {
+-    using C = Config<MATS, MX>;
+-    const uint8_t* x = stage + mat * BM * 32;
++                                         int n8, int lane, float (&acc)[MATS][Rows / 8][4]) {
++    using C = Config<MATS, MX, Rows>;
++    const uint8_t* x = stage + mat * Rows * 32;
+     const uint32_t* w = reinterpret_cast<const uint32_t*>(stage + C::X_BYTES) +
+                         mat * C::KS * C::CHUNKS * 4 + slice * C::MTL * map.k2 * 4;
+     if constexpr (MX) {
+ #if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
+-        uint32_t a[C::MTL][4], sfa[C::MTL];
+         const int g = lane >> 2, t = lane & 3;
++        const uint8_t* sf = stage + C::X_BYTES + C::W_BYTES + mat * Rows;
++        uint32_t a[C::MTL][4], sfa[C::MTL];
+ #pragma unroll
+         for (int m = 0; m < C::MTL; ++m) {
+             uint32_t lo[4], hi[4];
+             decode(w + m * map.k2 * 4, map, lo);
+             decode(w + (C::CHUNKS + m * map.k2) * 4, map, hi);
+-            sfa[m] = quantize_weight(lo, hi, t, a[m]);
++            if constexpr (Rows > BM) sfa[m] = quantize_mul1(lo, hi, t, a[m]);
++            else sfa[m] = quantize_weight(lo, hi, t, a[m]);
+         }
+-        const uint8_t* sf = stage + C::X_BYTES + C::W_BYTES + mat * BM;
+ #pragma unroll
+-        for (int n = 0; n < 8; ++n) {
++        for (int n = 0; n < Rows / 8; ++n) {
+             if (n < n8) {
+                 const int row = n * 8 + g;
+                 const auto* p = reinterpret_cast<const uint32_t*>(x + row * 32);
+@@ -257,7 +306,7 @@ __device__ __forceinline__ void mma_stage(const uint8_t* stage, const DecodeMap&
+         for (int m = 0; m < C::MTL; ++m) decode(w + m * map.k2 * 4, map, a[m]);
+         const int r = lane & 7, chunk = ((lane >> 3) & 1) ^ swizzle(r);
+ #pragma unroll
+-        for (int n = 0; n < 8; ++n) {
++        for (int n = 0; n < Rows / 8; ++n) {
+             if (n < n8) {
+                 uint32_t b[2];
+                 qmm_frag::ldmatrix2(b, reinterpret_cast<const half*>(x + (n * 8 + r) * 32 + chunk * 16));
+@@ -268,17 +317,18 @@ __device__ __forceinline__ void mma_stage(const uint8_t* stage, const DecodeMap&
+     }
+ }
+ 
+-template <int MATS, bool MX>
++template <int MATS, bool MX, int Rows>
+ __device__ __forceinline__ void epilogue(const ProjectArgs& a, float* ep, const int* members, int cnt, int expert,
+-                                        int col, int mat, int slice, int lane, const float (&acc)[MATS][8][4]) {
+-    using C = Config<MATS, MX>;
++                                        int col, int mat, int slice, int lane, const float (&acc)[MATS][Rows / 8][4]) {
++    using C = Config<MATS, MX, Rows>;
+     const int g = lane >> 2, t = lane & 3, warp = threadIdx.x >> 5;
+ #pragma unroll
+-    for (int part = 0; part < BM / C::ER; ++part) {
++    for (int part = 0; part < (Rows + C::ER - 1) / C::ER; ++part) {
+         if (part * C::ER >= cnt) break;
+         if (part) __syncthreads();
+ #pragma unroll
+         for (int n = 0; n < C::ER / 8; ++n) {
++            if (part * (C::ER / 8) + n >= Rows / 8) break;
+             float* p = ep + (mat * C::ER + 8 * n + 2 * t) * C::LDE + slice * C::MTL * 16 + g;
+ #pragma unroll
+             for (int m = 0; m < C::MTL; ++m) {
+@@ -331,9 +381,9 @@ __device__ __forceinline__ void epilogue(const ProjectArgs& a, float* ep, const
+     }
+ }
+ 
+-template <int MATS, bool MX>
++template <int MATS, bool MX, int Rows>
+ __device__ __forceinline__ void project(const ProjectArgs& a, uint8_t* ring, int* members) {
+-    using C = Config<MATS, MX>;
++    using C = Config<MATS, MX, Rows>;
+     const int item = blockIdx.x, col = blockIdx.y;
+     if (item >= a.counts[0]) return;
+     const int expert = a.items[3 * item];
+@@ -344,27 +394,26 @@ __device__ __forceinline__ void project(const ProjectArgs& a, uint8_t* ring, int
+     const int k2 = (mat ? a.k2_1 : a.k2_0)[expert];
+     const uint32_t* w = (mat ? a.t1 : a.t0)[expert];
+     const uint8_t* x = mat ? a.x1 : a.x0;
+-    if (tid < BM) members[tid] = tid < cnt ? a.members[off + tid] : -1;
++    if (tid < Rows) members[tid] = tid < cnt ? a.members[off + tid] : -1;
+     __syncthreads();
+-    const int pair = members[(tid >> 1) % BM];
+     const DecodeMap map(k2, lane);
+     constexpr int steps = C::K / (16 * C::KS);
+-    float acc[MATS][8][4] = {};
++    float acc[MATS][Rows / 8][4] = {};
+     for (int stage = 0; stage < 2; ++stage) {
+-        load_stage<MATS, MX>(ring + stage * C::STAGE, stage, col, pair, x, w, k2, a.pairs);
++        load_stage<MATS, MX, Rows>(ring + stage * C::STAGE, stage, col, members, x, w, k2, a.pairs);
+         tf_common::cp_commit();
+     }
+     tf_common::cp_wait<1>();
+     __syncthreads();
+     for (int s = 0; s < steps; ++s) {
+         if (s + 2 < steps)
+-            load_stage<MATS, MX>(ring + (s + 2) % 3 * C::STAGE, s + 2, col, pair, x, w, k2, a.pairs);
++            load_stage<MATS, MX, Rows>(ring + (s + 2) % 3 * C::STAGE, s + 2, col, members, x, w, k2, a.pairs);
+         tf_common::cp_commit();
+-        mma_stage<MATS, MX>(ring + s % 3 * C::STAGE, map, mat, slice, (cnt + 7) / 8, lane, acc);
++        mma_stage<MATS, MX, Rows>(ring + s % 3 * C::STAGE, map, mat, slice, (cnt + 7) / 8, lane, acc);
+         tf_common::cp_wait<1>();
+         __syncthreads();
+     }
+-    epilogue<MATS, MX>(a, reinterpret_cast<float*>(ring), members, cnt, expert, col, mat, slice, lane, acc);
++    epilogue<MATS, MX, Rows>(a, reinterpret_cast<float*>(ring), members, cnt, expert, col, mat, slice, lane, acc);
+ }
+ 
+ template <bool MX>
+diff --git a/zig/kernels/cuda/inkling2/loop_gate_tiles.cuh b/zig/kernels/cuda/inkling2/loop_gate_tiles.cuh
+index adc8a3372d..5f4a095e89 100644
+--- a/zig/kernels/cuda/inkling2/loop_gate_tiles.cuh
++++ b/zig/kernels/cuda/inkling2/loop_gate_tiles.cuh
+@@ -8,10 +8,8 @@ namespace ink2l {
+ constexpr int GateCols = 2304;
+ constexpr int GateChains = 256;
+ 
+-__device__ void gateDownTiles(const uint16_t* prepared, const uint16_t* down, uint16_t* zeta, int rows) {
++__device__ __forceinline__ void gateDownStore(uint16_t* zeta, int rows, const ink2gemm::Acc& acc) {
+     using namespace ink2gemm;
+-    Acc acc = {};
+-    dot(prepared, down, rows, kRank, 2 * GateCols, acc);
+ #pragma unroll
+     for (int mi = 0; mi < 2; ++mi)
+ #pragma unroll
+@@ -23,6 +21,86 @@ __device__ void gateDownTiles(const uint16_t* prepared, const uint16_t* down, ui
+             }
+ }
+ 
++__device__ void gateDownTiles(const uint16_t* prepared, const uint16_t* down, uint16_t* zeta, int rows) {
++    using namespace ink2gemm;
++    Acc acc = {};
++    dot(prepared, down, rows, kRank, 2 * GateCols, acc);
++    gateDownStore(zeta, rows, acc);
++}
++
++__device__ __forceinline__ float2 gateTileNorm(const float* h, const float* m, float eps, int lane) {
++    float2 partial = {};
++    // Emulate the eight original 32-lane warps and their final butterfly in one warp.
++    for (int chain = 0; chain < GateChains / 32; ++chain) {
++        float x = 0, y = 0;
++#pragma unroll
++        for (int i = lane + chain * 32; i < lane + chain * 32 + GateCols; i += GateChains) {
++            const float a = h[i], b = m[i];
++            x = __fmaf_rn(a, a, x);
++            y = __fmaf_rn(b, b, y);
++        }
++        x = warpSum(x);
++        y = warpSum(y);
++        if (lane == chain) partial = make_float2(x, y);
++    }
++    const float x = warpSum(partial.x), y = warpSum(partial.y);
++    return make_float2(rsqrtf(__fadd_rn(__fdiv_rn(x, float(GateCols)), eps)),
++                       rsqrtf(__fadd_rn(__fdiv_rn(y, float(GateCols)), eps)));
++}
++
++__device__ __forceinline__ void gateDownStage(ink2gemm::Stage& stage, const float* h, const float* m,
++                                             const float2* norms, const uint16_t* down, int rows, int k0) {
++    using namespace ink2gemm;
++    load(stage.b, down, 0, kRank, 2 * GateCols, k0);
++    const bool message = k0 >= GateCols;
++    const float* src = message ? m : h;
++    const int col0 = message ? k0 - GateCols : k0;
++    for (int i = threadIdx.x; i < kTile * kChunks; i += kThreads) {
++        const int r = i / kChunks, piece = i % kChunks, at = blockIdx.x * kTile + r;
++        uint16_t* dst = stage.a[r] + 8 * (piece ^ (r & 7));
++        uint4 v = {};
++        if (at < rows) {
++            const float inv = message ? norms[r].y : norms[r].x;
++            const auto* p = reinterpret_cast<const float4*>(src + size_t(at) * GateCols + col0 + piece * 8);
++            const float4 a = p[0], b = p[1];
++            v = make_uint4(uint32_t(tobf(__fmul_rn(a.x, inv))) | uint32_t(tobf(__fmul_rn(a.y, inv))) << 16,
++                           uint32_t(tobf(__fmul_rn(a.z, inv))) | uint32_t(tobf(__fmul_rn(a.w, inv))) << 16,
++                           uint32_t(tobf(__fmul_rn(b.x, inv))) | uint32_t(tobf(__fmul_rn(b.y, inv))) << 16,
++                           uint32_t(tobf(__fmul_rn(b.z, inv))) | uint32_t(tobf(__fmul_rn(b.w, inv))) << 16);
++        }
++        *reinterpret_cast<uint4*>(dst) = v;
++    }
++    tf_common::cp_commit();
++}
++
++// Fusion idea: MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold, 6e7378425b09, loop.cu, plotarmordev, Apache-2.0.
++__device__ void gateDownFused(const float* h, const float* m, const uint16_t* down, uint16_t* zeta,
++                              int rows, float eps) {
++    using namespace ink2gemm;
++    __shared__ float2 norms[kTile];
++    __shared__ __align__(16) Stage ring[2];
++    const int lane = threadIdx.x % 32;
++    for (int r = threadIdx.x / 32; r < kTile; r += kThreads / 32) {
++        const int at = blockIdx.x * kTile + r;
++        if (at >= rows) break;
++        const float2 inv = gateTileNorm(h + size_t(at) * GateCols, m + size_t(at) * GateCols, eps, lane);
++        if (lane == 0) norms[r] = inv;
++    }
++    __syncthreads();
++    Acc acc = {};
++    gateDownStage(ring[0], h, m, norms, down, rows, 0);
++    for (int k = 0, slot = 0; k < 2 * GateCols; k += kTile, slot ^= 1) {
++        if (k + kTile < 2 * GateCols) gateDownStage(ring[slot ^ 1], h, m, norms, down, rows, k + kTile);
++        else tf_common::cp_commit();
++        tf_common::cp_wait<1>();
++        __syncthreads();
++        multiply(ring[slot].a, ring[slot].b, acc);
++        __syncthreads();
++    }
++    tf_common::cp_wait<0>();
++    gateDownStore(zeta, rows, acc);
++}
++
+ __device__ void gateUpTiles(const float* h, const float* m, const uint16_t* zeta,
+                             const uint16_t* forget, const uint16_t* gain, float* out, int rows) {
+     constexpr int Tile = 64, Rows = 8, Threads = 128;
+diff --git a/zig/kernels/cuda/inkling2/loop_math.cu b/zig/kernels/cuda/inkling2/loop_math.cu
+index ba4124ea50..e8ca34dfac 100644
+--- a/zig/kernels/cuda/inkling2/loop_math.cu
++++ b/zig/kernels/cuda/inkling2/loop_math.cu
+@@ -439,6 +439,12 @@ extern "C" __global__ void __launch_bounds__(128)
+     ink2l::gateDownTiles(prepared, down, zeta, rows);
+ }
+ 
++extern "C" __global__ void __launch_bounds__(128)
++    tf_ink2_loop_gate_down_fused(const float* h, const float* m, const uint16_t* down, uint16_t* zeta,
++                                int rows, float eps) {
++    ink2l::gateDownFused(h, m, down, zeta, rows, eps);
++}
++
+ extern "C" __global__ void __launch_bounds__(256) tf_ink2_loop_messages_roles(
+     const uint16_t* bank0, const uint16_t* bank1, const float* qm, const float* qkv, float* out, int rows, float eps) {
+     ink2l::messageRoles(bank0, bank1, qm, qkv, out, rows, eps);
+diff --git a/zig/src/cli/plan_device.zig b/zig/src/cli/plan_device.zig
+index fb35021f8a..b5ef1de01f 100644
+--- a/zig/src/cli/plan_device.zig
++++ b/zig/src/cli/plan_device.zig
+@@ -157,6 +157,8 @@ fn jsonResult(j: *std.json.Stringify, r: mini.Result) !void {
+     try j.objectField("context");
+     try j.write(r.context);
+     if (r.paging) |pg| {
++        try j.objectField("prompt_rows");
++        try j.write(pg.prompt_rows);
+         try j.objectField("pool_tokens");
+         try j.write(pg.pool.pages * pg.layout.page_tokens);
+         try j.objectField("fixed_bytes_per_stream");
+@@ -263,6 +265,7 @@ pub fn run(a: Allocator, io: std.Io, out: *Writer, model: []const u8, dir: []con
+         }
+         if (r.result.components) |c| try printAmounts(out, "Allocation components", c);
+         if (r.result.paging) |pg| {
++            try out.print("Prompt chunk {d} rows\n", .{pg.prompt_rows});
+             try out.print("Shared KV pool {d} tokens, {d} fixed bytes per stream\n", .{
+                 pg.pool.pages * pg.layout.page_tokens, pg.layout.fixed_bytes,
+             });
+diff --git a/zig/src/core/contract/inkling2_experts_records.zig b/zig/src/core/contract/inkling2_experts_records.zig
+index 226de9e0cf..ccd8eb81fb 100644
+--- a/zig/src/core/contract/inkling2_experts_records.zig
++++ b/zig/src/core/contract/inkling2_experts_records.zig
+@@ -17,6 +17,58 @@ pub const cuda = [_]registry.CudaRecord{
+             .{ .regs = 125, .static = 16384, .bound = 256 },
+         },
+     },
++    // Wider grouped MXFP8 and the fused prompt gate, nvcc 13.4.92.
++    .{
++        .launch = .{
++            .name = "inkling2_exl3_batch tf_ink2_exl3_gm_gateup_mxfp8_wide",
++            .symbol = "tf_ink2_exl3_gm_gateup_mxfp8_wide",
++            .image = "inkling2_exl3_batch",
++            .threads = 256,
++            .dynamic = 35856,
++            .min_sm = 120,
++        },
++        .usage = .{
++            .{ .regs = 0, .static = 0 },
++            .{ .regs = 0, .static = 0 },
++            .{ .regs = 0, .static = 0 },
++            .{ .regs = 128, .static = 352, .bound = 256 },
++            .{ .regs = 128, .static = 352, .bound = 256 },
++        },
++    },
++    .{
++        .launch = .{
++            .name = "inkling2_exl3_batch tf_ink2_exl3_gm_down_mxfp8_wide",
++            .symbol = "tf_ink2_exl3_gm_down_mxfp8_wide",
++            .image = "inkling2_exl3_batch",
++            .threads = 256,
++            .dynamic = 17952,
++            .min_sm = 120,
++        },
++        .usage = .{
++            .{ .regs = 0, .static = 0 },
++            .{ .regs = 0, .static = 0 },
++            .{ .regs = 0, .static = 0 },
++            .{ .regs = 123, .static = 352, .bound = 256 },
++            .{ .regs = 123, .static = 352, .bound = 256 },
++        },
++    },
++    .{
++        .launch = .{
++            .name = "inkling2_loop_math tf_ink2_loop_gate_down_fused",
++            .symbol = "tf_ink2_loop_gate_down_fused",
++            .image = "inkling2_loop_math",
++            .threads = 128,
++            .dynamic = 0,
++            .min_sm = 120,
++        },
++        .usage = .{
++            .{ .regs = 0, .static = 0 },
++            .{ .regs = 0, .static = 0 },
++            .{ .regs = 0, .static = 0 },
++            .{ .regs = 90, .static = 33280, .bound = 128 },
++            .{ .regs = 90, .static = 33280, .bound = 128 },
++        },
++    },
+     .{ .launch = .{ .name = "exl3_experts tf_exl3_gateup_capped (Inkling 2)", .symbol = "tf_exl3_gateup_capped", .image = "exl3_experts", .threads = 32, .min_sm = 80 }, .usage = .{ .{ .regs = 38, .static = 0, .bound = 0 }, .{ .regs = 40, .static = 0, .bound = 0 }, .{ .regs = 40, .static = 0, .bound = 0 }, .{ .regs = 40, .static = 0, .bound = 0 }, .{ .regs = 40, .static = 0, .bound = 0 } }, .later_pending = true },
+     .{ .launch = .{ .name = "inkling2_experts tf_ink2x_group", .symbol = "tf_ink2x_group", .image = "inkling2_experts", .threads = 1024, .dynamic = 27648, .min_sm = 80 }, .usage = .{ .{ .regs = 28, .static = 144, .bound = 1024 }, .{ .regs = 36, .static = 144, .bound = 1024 }, .{ .regs = 36, .static = 144, .bound = 1024 }, .{ .regs = 35, .static = 144, .bound = 1024 }, .{ .regs = 35, .static = 144, .bound = 1024 } }, .later_pending = true },
+     .{ .launch = .{ .name = "inkling2_experts tf_ink2x_rows", .symbol = "tf_ink2x_rows", .image = "inkling2_experts", .threads = 128, .min_sm = 80 }, .usage = .{ .{ .regs = 156, .static = 32832, .bound = 128 }, .{ .regs = 156, .static = 32832, .bound = 128 }, .{ .regs = 156, .static = 32832, .bound = 128 }, .{ .regs = 144, .static = 32832, .bound = 128 }, .{ .regs = 144, .static = 32832, .bound = 128 } }, .later_pending = true },
+diff --git a/zig/src/families/inkling2/cuda_capacity.zig b/zig/src/families/inkling2/cuda_capacity.zig
+index 75397e471a..0ec14a7179 100644
+--- a/zig/src/families/inkling2/cuda_capacity.zig
++++ b/zig/src/families/inkling2/cuda_capacity.zig
+@@ -65,6 +65,7 @@ pub const Checkpoint = struct {
+     vision_weights: u64 = 0,
+     vision: ?native.VisionOptions = null,
+     last_loop_kv: bool = false,
++    prompt_rows: usize = loop.modelopt_prompt_rows,
+ 
+     pub fn scheduleGlobalVisits(ck: *const Checkpoint, last_loop: bool) u32 {
+         var seen: [config.max_layers]bool = @splat(false);
+@@ -136,7 +137,7 @@ pub const Checkpoint = struct {
+     }
+ 
+     pub fn allocationsMode(ck: *const Checkpoint, context: u32, format: Format, paged: bool) !Components {
+-        const rows_per_pass = loop.promptRows(ck.exl3);
++        const rows_per_pass = ck.prompt_rows;
+         const layout = try loop.CacheLayout.makeWithMode(&ck.text, &ck.schedule, context, format, rows_per_pass, paged, ck.last_loop_kv);
+         const slot = engine.slotAllocs(&layout, ck.schedule.n_visits);
+         const lane = backend.laneAllocs(ck.text.unpadded_vocab);
+@@ -163,7 +164,7 @@ pub const Checkpoint = struct {
+             .drafter_weights_and_padding = ck.draft_arena - prepared_head,
+             .drafter_prepared_head = prepared_head,
+             .dense_scratch = ck.dense_scratch,
+-            .model_working = ck.lazy_head_bytes + try engine.Model.planScratchMode(ck.text, context, if (ck.exl3) pack.expertGeometry(ck.text) else null, paged),
++            .model_working = ck.lazy_head_bytes + try engine.Model.planScratchMode(ck.text, context, if (ck.exl3) pack.expertGeometry(ck.text) else null, paged, rows_per_pass),
+             .backend_shared = shared[0] + shared[1] + shared[2],
+             .drafter_shared_other = draft_scratch - shared_taps - draft_partials,
+             .drafter_shared_taps = shared_taps,
+@@ -248,7 +249,7 @@ test "Mini capacity: published stream and FP8 KV sizes" {
+     var ck = try testCheckpoint(std.testing.allocator);
+     const drafted = try ck.allocations(131072, .fp8);
+     const conv = drafted.target_conv;
+-    const local_wider = (loop.promptRows(ck.exl3) - loop.modelopt_prompt_rows) * 40 * 2 * 8 * 132;
++    const local_wider = (ck.prompt_rows - loop.modelopt_prompt_rows) * 40 * 2 * 8 * 132;
+     const legacy_stream = drafted.stream() - drafted.drafterSession() - conv - conv / 3 * engine.window_rows;
+     try std.testing.expectEqual(2_478_755_336 + local_wider, legacy_stream);
+     try std.testing.expectEqual(3_048_988_680 + local_wider, drafted.stream());
+@@ -325,13 +326,21 @@ test "Mini capacity: shared, first-slot and additional-slot allocations across c
+     const before = r.start();
+     defer cuda.memory.setHook(before);
+     const held = cuda.usage(false).device;
+-    for ([_]u32{ 8192, 8704, 131072, 1048576 }) |context| {
++    const cases = [_]struct { context: u32, rows: usize }{
++        .{ .context = 8192, .rows = 2048 },
++        .{ .context = 8704, .rows = 4096 },
++        .{ .context = 131072, .rows = 8192 },
++        .{ .context = 1048576, .rows = 2048 },
++    };
++    for (cases) |case| {
++        const context = case.context;
+         for ([_]Format{ .fp8, .bf16 }) |format| {
+             for ([_]bool{ false, true }) |drafts| {
+                 var request = ck;
++                request.prompt_rows = case.rows;
+                 if (!drafts) request.draft_arena = 0;
+                 const c = try request.allocations(context, format);
+-                const layout = try loop.CacheLayout.init(&ck.text, &ck.schedule, context, format, loop.promptRows(ck.exl3));
++                const layout = try loop.CacheLayout.init(&ck.text, &ck.schedule, context, format, request.prompt_rows);
+                 var m: engine.Model = .{ .gpa = a, .d = d, .w = &w, .context = context, .layout = layout };
+                 defer m.deinit();
+                 try m.initScratch();
+diff --git a/zig/src/families/inkling2/cuda_native.zig b/zig/src/families/inkling2/cuda_native.zig
+index ca1174f348..6954202ced 100644
+--- a/zig/src/families/inkling2/cuda_native.zig
++++ b/zig/src/families/inkling2/cuda_native.zig
+@@ -39,6 +39,7 @@ pub const Paging = struct {
+     pool: core.kv_pool.Plan,
+     ready_bytes: u64,
+     cache_entries: usize = 0,
++    prompt_rows: usize = loop.modelopt_prompt_rows,
+ };
+ pub const Options = struct {
+     context: usize,
+@@ -303,7 +304,8 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+     var k = try engine.Kernels.load(ctx, c.exl3);
+     errdefer if (!moved) k.deinit();
+     try k.reserveDense(stream, w.layers);
+-    var m = try engine.Model.initWithPages(gpa, ctx.d, stream, &w, o.context, if (o.kv8) .fp8 else .bf16, if (o.paging) |pg| pg.pool.pages else 0, last_loop);
++    const rows = if (o.paging) |pg| pg.prompt_rows else loop.promptRows(c.exl3);
++    var m = try engine.Model.initWithPages(gpa, ctx.d, stream, &w, o.context, if (o.kv8) .fp8 else .bf16, if (o.paging) |pg| pg.pool.pages else 0, last_loop, rows);
+     errdefer if (!moved) m.deinit();
+     m.lazy_head = lazy;
+     lazy = null;
+@@ -342,8 +344,8 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+     try out.backend.warm(io);
+     const global_kv = loop.CacheLayout.globalBytesPerToken(&w.p, m.layout.format, last_loop);
+     if (last_loop) std.log.info("Mini CUDA last_loop_kv enabled", .{});
+-    std.log.info("Mini CUDA memory: target weights {d} bytes, drafter weights {d} bytes, {s} target KV {d} bytes per global token, {d} bytes allocated per stream", .{
+-        target_weights, draft_weights_bytes, @tagName(m.layout.format), global_kv, out.backend.streamBytesWithDraft(),
++    std.log.info("Mini CUDA memory: target weights {d} bytes, drafter weights {d} bytes, {s} target KV {d} bytes per global token, {d} bytes allocated per stream, {d} prompt rows", .{
++        target_weights, draft_weights_bytes, @tagName(m.layout.format), global_kv, out.backend.streamBytesWithDraft(), out.model.promptRows(),
+     });
+     return .{
+         .backend = out.backend.backend(),
+@@ -406,7 +408,7 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
+ test "Mini native registration and refusal wording are explicit" {
+     _ = dflash_weights;
+     try std.testing.expectEqualStrings("inkling2_loop", model_type);
+-    try std.testing.expect(max_segments == 1 and prompt_rows == 4096 and window_rows == 16);
++    try std.testing.expect(max_segments == 1 and prompt_rows == 8192 and window_rows == 16);
+     try std.testing.expectEqual(16, engine.max_slots); // the stream cap explain() names
+     for ([_]anyerror{ error.Inkling2LoopOneRankOnly, error.Inkling2LoopTextOnly, error.Inkling2DraftNeedsExl3, error.Inkling2CapturedKernels, error.Inkling2TooManyStreams }) |err| {
+         try std.testing.expect(explain(null, err) != null);
+diff --git a/zig/src/families/inkling2/loop.zig b/zig/src/families/inkling2/loop.zig
+index 9232da39e3..ed3b19c6c1 100644
+--- a/zig/src/families/inkling2/loop.zig
++++ b/zig/src/families/inkling2/loop.zig
+@@ -11,11 +11,43 @@ pub fn validateLoad(c: *const config.Config, rank: usize, images: bool) !void {
+ }
+ 
+ pub const modelopt_prompt_rows: usize = 2048;
+-pub const exl3_prompt_rows: usize = 4096;
++pub const exl3_prompt_rows: usize = 8192;
+ 
+ pub fn promptRows(exl3: bool) usize {
+-    if (!exl3) return modelopt_prompt_rows;
+-    return @import("sys").environment.read(usize, "TF_INKLING2_PREFILL_ROWS", modelopt_prompt_rows) catch modelopt_prompt_rows;
++    return promptRowsOverride(exl3) orelse modelopt_prompt_rows;
++}
++
++pub fn promptRowsOverride(exl3: bool) ?usize {
++    if (!exl3) return null;
++    return @import("sys").environment.read(?usize, "TF_INKLING2_PREFILL_ROWS", null) catch null;
++}
++
++pub fn defaultPromptRows(exl3: bool, total: u64, capability: u32) usize {
++    const tier24 = (24 << 30) - (512 << 20);
++    return if (exl3 and capability >= 120 and total >= tier24) 4096 else modelopt_prompt_rows;
++}
++
++pub fn chunkEnd(at: usize, next_mark: usize, reuse: []const u32, max_rows: usize, balanced: bool) usize {
++    var boundary = next_mark;
++    for (reuse) |token| {
++        if (token > at and token < boundary) boundary = token;
++    }
++    if (!balanced) return @min(boundary, (at / max_rows + 1) * max_rows);
++    const remaining = boundary - at;
++    const passes = (remaining + max_rows - 1) / max_rows;
++    return at + (remaining + passes - 1) / passes;
++}
++
++test "balanced prompt chunks finish exactly at the next required boundary" {
++    const boundary = 8212;
++    var at: usize = 0;
++    for ([_]usize{ 1643, 1643, 1642, 1642, 1642 }) |length| {
++        const end = chunkEnd(at, boundary, &.{}, 2048, true);
++        try std.testing.expectEqual(length, end - at);
++        at = end;
++    }
++    try std.testing.expectEqual(boundary, at);
++    try std.testing.expectEqual(@as(usize, 8192), chunkEnd(6144, 16384, &.{ 6144, 8192, 9000 }, 8192, true));
+ }
+ 
+ pub fn lastLoopKv(flag: bool) bool {
+diff --git a/zig/src/families/inkling2/loop_backend.zig b/zig/src/families/inkling2/loop_backend.zig
+index f7d0ea46ea..a49808bfa9 100644
+--- a/zig/src/families/inkling2/loop_backend.zig
++++ b/zig/src/families/inkling2/loop_backend.zig
+@@ -11,6 +11,7 @@ const graph = @import("loop_graphs.zig");
+ const masked_draw = @import("loop_masked_draw.zig");
+ const pages = @import("loop_pages.zig");
+ const prefix = @import("loop_prompt.zig");
++const loop = @import("loop.zig");
+ const core = @import("core");
+ const kv = core.kv_pool;
+ 
+@@ -62,6 +63,7 @@ pub fn streamBytes(m: *const Model) u64 {
+ }
+ 
+ pub const Backend = struct {
++    balance_prefill: bool = false,
+     gpa: std.mem.Allocator,
+     d: *const cuda.Driver,
+     m: *Model,
+@@ -170,6 +172,7 @@ pub const Backend = struct {
+         var meta = try cuda.DeviceBuffer.alloc(d, sizes[2]);
+         errdefer meta.free();
+         var b: Backend = .{ .gpa = gpa, .d = d, .m = m, .k = k, .s = s, .tokens = tokens, .logits16 = logits16, .meta = meta };
++        b.balance_prefill = m.w.c.exl3 and try @import("sys").environment.read(bool, "TF_INKLING2_PREFILL_BALANCE", false);
+         try b.slotBuffers(m.n_slots);
+         return b;
+     }
+@@ -337,13 +340,8 @@ pub const Backend = struct {
+         const prompt = s.prompt();
+         const at = l.fill.?;
+         if (s.isCancelled()) return error.Cancelled;
+-        const rows_per_pass = b.m.promptRows();
+-        var end = @min(prompt.len, (at / rows_per_pass + 1) * rows_per_pass);
+         const mark = prefix.nextMark(l.cache.marks, at, prompt.len);
+-        end = @min(end, mark);
+-        for (s.reuse.marks) |reuse_at| {
+-            if (reuse_at > at and reuse_at < end) end = reuse_at;
+-        }
++        const end = loop.chunkEnd(at, @min(mark, prompt.len), s.reuse.marks, b.m.promptRows(), b.balance_prefill);
+         const done = end == prompt.len;
+         if (s.images.len == 0 and b.m.w.c.exl3 and
+             (b.drafter == null or (b.m.capture_taps and b.drafter.? == .dflash2)) and
+diff --git a/zig/src/families/inkling2/loop_engine.zig b/zig/src/families/inkling2/loop_engine.zig
+index aad1cffafa..2824d8758d 100644
+--- a/zig/src/families/inkling2/loop_engine.zig
++++ b/zig/src/families/inkling2/loop_engine.zig
+@@ -174,11 +174,10 @@ pub const Model = struct {
+     }
+ 
+     pub fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, s: cuda.Stream, w: *const weights_.Weights, context: usize, format: loop.CacheFormat) !Model {
+-        return initWithPages(gpa, d, s, w, context, format, 0, loop.lastLoopKv(false));
++        return initWithPages(gpa, d, s, w, context, format, 0, loop.lastLoopKv(false), loop.promptRows(w.c.exl3));
+     }
+ 
+-    pub fn initWithPages(gpa: std.mem.Allocator, d: *const cuda.Driver, s: cuda.Stream, w: *const weights_.Weights, context: usize, format: loop.CacheFormat, count: usize, last_loop: bool) !Model {
+-        const rows = loop.promptRows(w.c.exl3);
++    pub fn initWithPages(gpa: std.mem.Allocator, d: *const cuda.Driver, s: cuda.Stream, w: *const weights_.Weights, context: usize, format: loop.CacheFormat, count: usize, last_loop: bool, rows: usize) !Model {
+         const layout = try loop.CacheLayout.makeWithMode(&w.c.text, &w.p, @intCast(context), format, rows, count > 0, last_loop);
+         var m: Model = .{
+             .gpa = gpa,
+@@ -204,10 +203,10 @@ pub const Model = struct {
+     }
+ 
+     pub fn planScratch(c: config.Text, context: usize, expert: ?cuda.exl3_experts.Layer) !usize {
+-        return planScratchMode(c, context, expert, false);
++        return planScratchMode(c, context, expert, false, loop.promptRows(expert != null));
+     }
+ 
+-    pub fn planScratchMode(c: config.Text, context: usize, expert: ?cuda.exl3_experts.Layer, paged: bool) !usize {
++    pub fn planScratchMode(c: config.Text, context: usize, expert: ?cuda.exl3_experts.Layer, paged: bool, rows: usize) !usize {
+         const Counter = struct {
+             bytes: usize = 0,
+             fn alloc(self: *@This(), bytes: usize) !u64 {
+@@ -216,7 +215,7 @@ pub const Model = struct {
+             }
+         };
+         var counter: Counter = .{};
+-        _ = try scratchAlloc(&counter, c, context, loop.promptRows(expert != null), expert, paged);
++        _ = try scratchAlloc(&counter, c, context, rows, expert, paged);
+         return counter.bytes;
+     }
+ 
+@@ -239,7 +238,7 @@ pub const Model = struct {
+             .pos = try buffers.alloc(rows * 4),
+             .seg_of = try buffers.alloc(rows * 4),
+             .segs = try buffers.alloc((@as(usize, 1) + @intFromBool(paged)) * max_slots * @sizeOf(attention.Seg)),
+-            .tiles = try buffers.alloc(round.tile_storage * @sizeOf(attention.Tile)),
++            .tiles = try buffers.alloc(round.tileStorage(rows) * @sizeOf(attention.Tile)),
+             .partial_a = try buffers.alloc(rows * h * 2),
+             .partial_b = try buffers.alloc(rows * h * 2),
+             .prelude = try buffers.alloc(rows * h * 2),
+diff --git a/zig/src/families/inkling2/loop_exl3_experts.zig b/zig/src/families/inkling2/loop_exl3_experts.zig
+index 6c9da4f7af..3ccab76913 100644
+--- a/zig/src/families/inkling2/loop_exl3_experts.zig
++++ b/zig/src/families/inkling2/loop_exl3_experts.zig
+@@ -24,34 +24,38 @@ const Gm = struct {
+     rot: cuda.Function,
+     gateup: cuda.Function,
+     down: cuda.Function,
++    rows: u32,
+     gate_shared: u32,
+     down_shared: u32,
+ 
+     const tile = 64;
++    const wide_tile = 88;
+     const cols = 128;
+     const threads = 256;
+ 
+-    fn load(image: cuda.Module, mode: GmMode) !?Gm {
++    fn load(image: cuda.Module, mode: GmMode, wide: bool) !?Gm {
+         switch (mode) {
+             .off => return null,
+             inline else => |selected| {
+                 const suffix = "_" ++ @tagName(selected);
+                 const rot = try image.function("tf_ink2_exl3_rot" ++ suffix);
+-                const gate = try image.function("tf_ink2_exl3_gm_gateup" ++ suffix);
+-                const down = try image.function("tf_ink2_exl3_gm_down" ++ suffix);
+-                const gate_shared = sharedBytes(2, selected);
+-                const down_shared = sharedBytes(1, selected);
++                const rows: u32 = if (wide) wide_tile else tile;
++                const gate = try image.function(if (wide) "tf_ink2_exl3_gm_gateup_mxfp8_wide" else "tf_ink2_exl3_gm_gateup" ++ suffix);
++                const down = try image.function(if (wide) "tf_ink2_exl3_gm_down_mxfp8_wide" else "tf_ink2_exl3_gm_down" ++ suffix);
++                const gate_shared = sharedBytes(2, selected, rows);
++                const down_shared = sharedBytes(1, selected, rows);
+                 if (selected == .mxfp8) try gate.allowDynamicShared(gate_shared);
+-                return .{ .rot = rot, .gateup = gate, .down = down, .gate_shared = gate_shared, .down_shared = down_shared };
++                return .{ .rot = rot, .gateup = gate, .down = down, .rows = rows, .gate_shared = gate_shared, .down_shared = down_shared };
+             },
+         }
+     }
+ 
+     // Config::SHARED in exl3_prefill_gm.cuh. The FP32 epilogue reuses the three-stage ring.
+-    fn sharedBytes(matrices: u32, mode: GmMode) u32 {
++    fn sharedBytes(matrices: u32, mode: GmMode, rows: u32) u32 {
+         const ks: u32 = if (mode == .mxfp8) 2 else 1;
+-        const scale_bytes: u32 = if (mode == .mxfp8) tile else 0;
+-        return matrices * @max(3 * (tile * 32 + ks * (cols / 16) * 12 * 16 + scale_bytes), 32 * (cols + 4) * 4);
++        const data_bytes = matrices * (rows * 32 + ks * (cols / 16) * 12 * 16);
++        const scale_bytes = if (mode == .mxfp8) std.mem.alignForward(u32, rows * matrices, 16) else 0;
++        return @max(3 * (data_bytes + scale_bytes), matrices * 32 * (cols + 4) * 4);
+     }
+ };
+ 
+@@ -242,6 +246,7 @@ pub const Kernels = struct {
+     router: grouped.Router,
+     resident: ?ex.Resident = null,
+     gm: ?Gm = null,
++    gm_wide: ?Gm = null,
+     mx: ?MxExperts = null,
+     mx_scratch: ?*MxScratch = null,
+ 
+@@ -255,6 +260,7 @@ pub const Kernels = struct {
+         const sm = try d.currentCapability();
+         var resident: ?ex.Resident = null;
+         var gm: ?Gm = null;
++        var gm_wide: ?Gm = null;
+         var mx: ?MxExperts = null;
+         var mx_scratch: ?*MxScratch = null;
+         errdefer if (mx_scratch) |scratch| scratch.destroy();
+@@ -262,7 +268,9 @@ pub const Kernels = struct {
+             batch = try cuda.Module.load(d, cuda.kernels.inkling2_exl3_batch);
+             const raw = @import("sys").environment.Process.get(.{}, "TF_INKLING2_EXL3_GM") orelse "mxfp8";
+             const mode = std.meta.stringToEnum(GmMode, raw) orelse return error.BadExpertGmMode;
+-            gm = try Gm.load(batch.?, mode);
++            gm = try Gm.load(batch.?, mode, false);
++            if (mode == .mxfp8 and try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_GM_WIDE", sm == 120))
++                gm_wide = try Gm.load(batch.?, mode, true);
+             const expert_scratch = if (@import("sys").environment.Process.get(.{}, "TF_INKLING2_EXL3_MXFP8_SCRATCH")) |raw_s|
+                 std.mem.eql(u8, raw_s, "1") or std.mem.eql(u8, raw_s, "true")
+             else
+@@ -300,6 +308,7 @@ pub const Kernels = struct {
+             .router = try grouped.Router.resolve(mod),
+             .resident = resident,
+             .gm = gm,
++            .gm_wide = gm_wide,
+             .mx = mx,
+             .mx_scratch = mx_scratch,
+         };
+@@ -357,7 +366,10 @@ pub fn run(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits: Bit
+     if (bits.lo < 2 or bits.hi > 16 or bits.lo > bits.hi) return error.BadExpertBits; // core decodes 1 to 8 bits
+     const mini = l.dims == 2304 and l.width == 1152;
+     if (rows >= gm_from and mini and bits.lo >= 4 and bits.hi <= 12 and wts != 0 and out != 0) {
+-        if (e.gm) |gm| return runGm(e, gm, s, l, caps, x, x_stride, x_dtype, pick, wts, rows, out, sc);
++        if (e.gm) |gm| {
++            const selected = if (rows >= prefill_from) e.gm_wide orelse gm else gm;
++            return runGm(e, selected, s, l, caps, x, x_stride, x_dtype, pick, wts, rows, out, sc);
++        }
+     }
+     var c = l;
+     c.act_mode = 3;
+@@ -393,7 +405,7 @@ fn runGm(e: *const Kernels, gm: Gm, s: cuda.Stream, l: ex.Layer, caps: Caps, x:
+         break :blk e.mx_scratch.?.acquire(s, MxExperts.bytes);
+     } else null;
+     const mx = if (ptr != null) e.mx else null;
+-    const tile: usize = if (mx != null) MxExperts.tile else Gm.tile;
++    const tile: usize = if (mx != null) MxExperts.tile else gm.rows;
+     const items: u32 = @intCast(grouped.maxItems(pairs, l.experts + 1, tile));
+     try e.router.route(s, pick, pairs, l.experts + 1, tile, plan);
+     var args: launch.Args = .{};
+diff --git a/zig/src/families/inkling2/loop_math_cuda.zig b/zig/src/families/inkling2/loop_math_cuda.zig
+index cf02818533..96181648e2 100644
+--- a/zig/src/families/inkling2/loop_math_cuda.zig
++++ b/zig/src/families/inkling2/loop_math_cuda.zig
+@@ -32,6 +32,7 @@ pub const Kernels = struct {
+     gate_up_fn: cuda.Function,
+     gate_up_norm: cuda.Function,
+     gate_down_tiles: ?cuda.Function = null,
++    gate_down_fused: ?cuda.Function = null,
+     gate_up_tiles: ?cuda.Function = null,
+     project_qkv_fn: cuda.Function,
+     round_bf16_fn: cuda.Function,
+@@ -41,6 +42,7 @@ pub const Kernels = struct {
+         var mod = try cuda.Module.load(d, cuda.kernels.inkling2_loop_math);
+         errdefer mod.unload();
+         const tiled = try d.currentCapability() >= 120;
++        const fused = tiled and try @import("sys").environment.read(bool, "TF_INKLING2_GATE_DOWN_FUSED", false);
+         return .{
+             .mod = mod,
+             .ar_fn = try mod.function("tf_ink2_loop_ar"),
+@@ -53,6 +55,7 @@ pub const Kernels = struct {
+             .gate_up_fn = try mod.function("tf_ink2_loop_gate_up"),
+             .gate_up_norm = try mod.function("tf_ink2_loop_gate_up_norm"),
+             .gate_down_tiles = if (tiled) try mod.function("tf_ink2_loop_gate_down_tiles") else null,
++            .gate_down_fused = if (fused) try mod.function("tf_ink2_loop_gate_down_fused") else null,
+             .gate_up_tiles = if (tiled) try mod.function("tf_ink2_loop_gate_up_tiles") else null,
+             .project_qkv_fn = try mod.function("tf_ink2_loop_project_qkv"),
+             .round_bf16_fn = try mod.function("tf_ink2_loop_round_bf16"),
+@@ -185,6 +188,13 @@ pub fn gateDownPrepared(
+ ) !void {
+     if (rows == 0 or c == 0) return error.Inkling2LoopGateShape;
+     const grid: u32 = @intCast(rows);
++    if (rows > 128 and c == 2304 and (state | message | down) % 16 == 0) if (k.gate_down_fused) |f| {
++        var args: cuda.Args = .{};
++        for ([_]u64{ state, message, down, zeta }) |v| args.add(v);
++        args.add(int(rows));
++        args.add(eps);
++        return go(f, s, .{ .x = (grid + 63) / 64 }, 128, &args);
++    };
+     var a: cuda.Args = .{};
+     for ([_]u64{ state, message, prepared }) |v| a.add(v);
+     a.add(int(c));
+diff --git a/zig/src/families/inkling2/loop_round.zig b/zig/src/families/inkling2/loop_round.zig
+index eaa2eb259b..688162a777 100644
+--- a/zig/src/families/inkling2/loop_round.zig
++++ b/zig/src/families/inkling2/loop_round.zig
+@@ -14,7 +14,14 @@ const prompt_rows = engine.prompt_rows;
+ const window_rows = engine.window_rows;
+ const max_tiles = attention.tileCount(prompt_rows, 4);
+ const window_tiles: usize = 2; // up to 16 rows at the Mini's three query heads per KV head
+-pub const tile_storage: usize = @max(2 * max_tiles, engine.max_slots * 2 * window_tiles);
++fn promptTileStride(rows: usize) usize {
++    // Retain the v3 allocation on 16 GiB cards.
++    return attention.tileCount(@max(rows, 4096), 4);
++}
++
++pub fn tileStorage(rows: usize) usize {
++    return @max(2 * promptTileStride(rows), engine.max_slots * 2 * window_tiles);
++}
+ 
+ pub const Chain = struct {
+     slot: usize,
+@@ -44,8 +51,8 @@ pub const Shape = struct {
+     prompt_last_pos: ?u32 = null,
+ };
+ 
+-fn tileOffset(count: usize, i: usize, kind: usize) usize {
+-    return (2 * i + kind) * (if (count == 1) max_tiles else window_tiles);
++fn tileOffset(count: usize, i: usize, kind: usize, rows: usize) usize {
++    return (2 * i + kind) * (if (count == 1) promptTileStride(rows) else window_tiles);
+ }
+ 
+ fn shapeFor(chains: []const Chain, head0: usize, heads: usize, taps: bool, context: usize, slots: usize, rows_per_pass: usize, groups: [2]u32) !Shape {
+@@ -60,7 +67,7 @@ fn shapeFor(chains: []const Chain, head0: usize, heads: usize, taps: bool, conte
+         seen.set(chain.slot);
+         if ((chain.record or chains.len > 1) and n > window_rows) return error.WindowTooWide;
+         const tiles = [2]usize{ attention.tileCount(n, groups[0]), attention.tileCount(n, groups[1]) };
+-        const capacity = if (chains.len == 1) max_tiles else window_tiles;
++        const capacity = if (chains.len == 1) promptTileStride(rows_per_pass) else window_tiles;
+         if (tiles[0] > capacity or tiles[1] > capacity) return error.TooManyTiles;
+         part.* = .{
+             .slot = @intCast(chain.slot),
+@@ -97,7 +104,7 @@ pub fn prepare(m: *Model, s: cuda.Stream, chains: []const Chain, head0: usize, h
+         for (groups, 0..) |group, kind| {
+             var tiles: [max_tiles]attention.Tile = undefined;
+             const count = try attention.tiles(segs[i..][0..1], group, &tiles);
+-            const at = tileOffset(chains.len, i, kind);
++            const at = tileOffset(chains.len, i, kind, m.promptRows());
+             try m.upload(s, m.s.tiles + at * @sizeOf(attention.Tile), std.mem.sliceAsBytes(tiles[0..count]));
+         }
+     }
+@@ -257,7 +264,7 @@ pub fn executePrompt(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, image
+                 .pos = m.s.pos + r0 * 4,
+                 .seg_of = m.s.seg_of,
+                 .segs = m.s.segs + (i + if (dynamic and m.pages != null) @as(usize, engine.max_slots) else 0) * @sizeOf(attention.Seg),
+-                .tiles = m.s.tiles + tileOffset(shape.count, i, kind) * @sizeOf(attention.Tile),
++                .tiles = m.s.tiles + tileOffset(shape.count, i, kind, m.promptRows()) * @sizeOf(attention.Tile),
+                 .n_tiles = part.tiles[kind],
+                 .last_pos = @intCast(m.context - 1),
+                 .sliding_prompt = lw.attn.exl3 != null and shape.count == 1 and !part.record and
+@@ -401,7 +408,7 @@ fn trimLast(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, visit: @import
+     try ops.rowdot(&k.glue, s, xq, lw.attn.sink, m.s.sink, tn, layer.heads.q, h, true, false);
+     const empty: [prompt_rows]u32 = @splat(0);
+     const tail_shape = try prepare(m, s, &.{.{ .slot = part.slot, .position = m.trim_pos + tail, .tokens = empty[0..tn] }}, 0, 0, false);
+-    const tr: attention.Rows = .{ .rows = @intCast(tn), .heads = layer.heads.q, .kv_heads = layer.heads.kv, .pos = m.s.pos, .seg_of = m.s.seg_of, .segs = seg, .tiles = m.s.tiles + tileOffset(1, 0, 1) * @sizeOf(attention.Tile), .n_tiles = tail_shape.parts[0].tiles[1], .last_pos = @intCast(m.context - 1) };
++    const tr: attention.Rows = .{ .rows = @intCast(tn), .heads = layer.heads.q, .kv_heads = layer.heads.kv, .pos = m.s.pos, .seg_of = m.s.seg_of, .segs = seg, .tiles = m.s.tiles + tileOffset(1, 0, 1, m.promptRows()) * @sizeOf(attention.Tile), .n_tiles = tail_shape.parts[0].tiles[1], .last_pos = @intCast(m.context - 1) };
+     try attention.prepQOnly(&k.attn, s, tr, geometry, cfg, .{ m.s.q_raw, m.s.rel_raw }, .{ lw.attn.q_scale, lw.attn.rel_scale }, m.s.q_prepared, m.s.rel_prepared, cache);
+     try attention.relTable(&k.attn, s, tr, m.s.rel_prepared, lw.attn.rel_proj, m.s.rel_table);
+     try attention.attend(&k.attn, s, tr, geometry, stride, m.promptRows() * layer.heads.q * stride, m.s.q_prepared, cache, m.s.rel_table, m.s.part_o, m.s.part_ml, m.s.sink, m.s.gate, m.s.attn_heads);
+@@ -440,10 +447,10 @@ test "shared windows retain slot, row offset, rewind and tile shape" {
+     try std.testing.expectError(error.BadLoopRows, shapeFor(&inputs, 0, 4, true, 4096, 4, prompt_rows, .{ 3, 3 }));
+ }
+ 
+-test "a 4096-row EXL3 pass fits the prepared attention tiles" {
++test "an 8192-row EXL3 pass fits the prepared attention tiles" {
+     const ids: [prompt_rows]u32 = @splat(0);
+     const chain: Chain = .{ .slot = 0, .position = 4096, .tokens = &ids };
+-    const shape = try shapeFor(&.{chain}, ids.len - 1, 1, true, 8192, 1, prompt_rows, .{ 3, 3 });
+-    try std.testing.expectEqual(@as(u16, 192), shape.parts[0].tiles[0]);
+-    try std.testing.expectEqual(@as(usize, 4096), shape.rows);
++    const shape = try shapeFor(&.{chain}, ids.len - 1, 1, true, 12288, 1, prompt_rows, .{ 3, 3 });
++    try std.testing.expectEqual(@as(u16, 384), shape.parts[0].tiles[0]);
++    try std.testing.expectEqual(@as(usize, 8192), shape.rows);
+ }
+diff --git a/zig/src/native/cuda_mini_capacity.zig b/zig/src/native/cuda_mini_capacity.zig
+index 62fc6a66ce..07a319c8df 100644
+--- a/zig/src/native/cuda_mini_capacity.zig
++++ b/zig/src/native/cuda_mini_capacity.zig
+@@ -133,7 +133,7 @@ fn admit(a: Allocator, ck: *const mini.capacity.Checkpoint, before: budget.Pool,
+     r.components = c;
+     r.tracked = .{ .weights_check = weight_check, .first_stream_state = state, .model = model, .per_stream = stream, .extra_streams = extra, .ready = ready };
+     r.rooms.after_streams = room - extra - c.target_global_kv;
+-    r.paging = .{ .layout = layout, .pool = pool, .ready_bytes = ready, .cache_entries = cache_entries };
++    r.paging = .{ .layout = layout, .pool = pool, .ready_bytes = ready, .cache_entries = cache_entries, .prompt_rows = ck.prompt_rows };
+     return r;
+ }
+ 
+@@ -206,7 +206,14 @@ pub fn plan(a: Allocator, io: std.Io, dir: []const u8, before: budget.Pool, q: Q
+     const host_savings = ck.placeHostEmbed(host_embed, before.unified);
+     var selected = q;
+     selected.cache_entries = @min(kv.most_snaps, try @import("core").kv_prompts.sharingDefault(q.cache_entries));
++    const forced_rows = mini.loop.promptRowsOverride(ck.exl3);
++    const total = @min(before.total, before.limit orelse before.total);
++    ck.prompt_rows = forced_rows orelse mini.loop.defaultPromptRows(ck.exl3, total, q.capability);
+     var report = try search(a, &ck, before, weight_check - host_savings, selected);
++    if (forced_rows == null and ck.prompt_rows != mini.loop.modelopt_prompt_rows and report.result.paging == null) {
++        ck.prompt_rows = mini.loop.modelopt_prompt_rows;
++        report = try search(a, &ck, before, weight_check - host_savings, selected);
++    }
+     report.last_loop_kv = ck.last_loop_kv;
+     report.host_embed = host_embed;
+     return report;
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 8933be56f0..8e0fc34666 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -33,14 +33,16 @@ pub const Rule = struct {
+     /// The release from which the server refuses this alias, naming `flag`.
+     retire: ?[]const u8 = null,
+ };
+-
+ pub fn isReal(kind: Kind) bool {
+     return kind == .real or kind == .positive_real or kind == .signed_real;
+ }
+ pub const rules = [_]Rule{
+     .{ .name = "TF_TOOL_CALL_GUARD", .scope = .common, .kind = .flag, .forms = "0 or 1 (default 0)" },
+     .{ .name = "TF_REASONING_FIELD", .scope = .common, .kind = .word, .words = &.{ "reasoning_content", "reasoning", "both" }, .forms = "reasoning_content, reasoning or both (default reasoning_content)" },
+-    .{ .name = "TF_INKLING2_PREFILL_ROWS", .scope = .cuda, .kind = .size, .only = &.{ 2048, 4096 }, .forms = "2048 or 4096 rows per Mini EXL3 CUDA prompt pass (default 2048)" },
++    .{ .name = "TF_INKLING2_EXL3_GM_WIDE", .scope = .cuda, .kind = .toggle, .forms = "use wider Mini EXL3 MXFP8 expert tiles" },
++    .{ .name = "TF_INKLING2_PREFILL_BALANCE", .scope = .cuda, .kind = .toggle, .forms = "balance Mini EXL3 prompt passes between cache marks" },
++    .{ .name = "TF_INKLING2_GATE_DOWN_FUSED", .scope = .cuda, .kind = .toggle, .forms = "fuse Mini prompt gate preparation and gate-down" },
++    .{ .name = "TF_INKLING2_PREFILL_ROWS", .scope = .cuda, .kind = .size, .only = &.{ 2048, 4096, 8192 }, .forms = "2048, 4096 or 8192 rows per Mini EXL3 CUDA prompt pass" },
+     .{ .name = "TF_INKLING2_PFDENSE", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1 on Blackwell; tiled Mini EXL3 dense prefill)" },
+     .{ .name = "TF_INKLING2_LAST_LOOP_KV", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; share looped-layer KV across passes)" },
+     .{ .name = "TF_INKLING2_HOST_EMBED", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1 on discrete GPUs, 0 on unified memory; map Mini's embedding from pinned host memory)" },
+@@ -470,11 +472,9 @@ pub fn value(comptime T: type, name: [:0]const u8, raw: ?[]const u8, default: T)
+     std.debug.assert(isReal(rule(name).kind) == (@typeInfo(Plain(T)) == .float) and rule(name).kind != .range and rule(name).kind != .path);
+     return decode(T, (try checked(name, raw)) orelse return default);
+ }
+-
+ fn Plain(comptime T: type) type {
+     return if (@typeInfo(T) == .optional) @typeInfo(T).optional.child else T;
+ }
+-
+ fn decode(comptime T: type, n: u64) T {
+     return switch (@typeInfo(T)) {
+         .optional => |o| decode(o.child, n),
+diff --git a/zig/src/platform/environment_test.zig b/zig/src/platform/environment_test.zig
+index 69f20f29ab..5488c8283f 100644
+--- a/zig/src/platform/environment_test.zig
++++ b/zig/src/platform/environment_test.zig
+@@ -75,6 +75,11 @@ const valid = [_]Case{
+     .{ .name = "TF_INKLING2_LAZY_HEAD", .raw = "1", .n = 1 },
+     .{ .name = "TF_INKLING2_ATTN_FP8_PREFETCH", .raw = "1", .n = 1 },
+     .{ .name = "TF_INKLING2_PREFILL_ROWS", .raw = "2048", .n = 2048 },
++    .{ .name = "TF_INKLING2_PREFILL_ROWS", .raw = "4096", .n = 4096 },
++    .{ .name = "TF_INKLING2_PREFILL_ROWS", .raw = "8192", .n = 8192 },
++    .{ .name = "TF_INKLING2_EXL3_GM_WIDE", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_PREFILL_BALANCE", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_GATE_DOWN_FUSED", .raw = "1", .n = 1 },
+     .{ .name = "TF_INKLING2_PFDENSE", .raw = "0", .n = 0 },
+     .{ .name = "TF_INKLING2_PFDENSE", .raw = "1", .n = 1 },
+     .{ .name = "TF_INKLING2_LAST_LOOP_KV", .raw = "0", .n = 0 },
+diff --git a/zig/tests/cuda/inkling2_mini_exl3_main.zig b/zig/tests/cuda/inkling2_mini_exl3_main.zig
+index 452f191e2a..eed7c7655a 100644
+--- a/zig/tests/cuda/inkling2_mini_exl3_main.zig
++++ b/zig/tests/cuda/inkling2_mini_exl3_main.zig
+@@ -44,8 +44,9 @@ pub fn main(init: std.process.Init) !void {
+         return @import("inkling2_mini_verify.zig").cacheFidelity(gpu, args[2], args[3]);
+     if (args.len == 4 and std.mem.eql(u8, args[1], "inkling2-mini-concurrent"))
+         return @import("inkling2_mini_verify.zig").concurrent(gpu, args[2], args[3]);
+-    if (args.len == 5 and std.mem.eql(u8, args[1], "inkling2-mini-prefill-logits"))
+-        return @import("inkling2_mini_verify.zig").prefillLogits(gpu, args[2], args[3], args[4]);
++    const paged_logits = std.mem.eql(u8, args[1], "inkling2-mini-paged-prefill-logits");
++    if (args.len == 5 and (paged_logits or std.mem.eql(u8, args[1], "inkling2-mini-prefill-logits")))
++        return @import("inkling2_mini_verify.zig").prefillLogits(gpu, args[2], args[3], args[4], paged_logits);
+     if (args.len == 5 and std.mem.eql(u8, args[1], "inkling2-mini-verify"))
+         return @import("inkling2_mini_verify.zig").run(gpu, args[2], args[3], args[4]);
+     if (args.len == 5 and std.mem.eql(u8, args[1], "inkling2-mini-draft-acceptance"))
+diff --git a/zig/tests/cuda/inkling2_mini_verify.zig b/zig/tests/cuda/inkling2_mini_verify.zig
+index 8a6ba42242..8e7144e9a2 100644
+--- a/zig/tests/cuda/inkling2_mini_verify.zig
++++ b/zig/tests/cuda/inkling2_mini_verify.zig
+@@ -51,7 +51,7 @@ fn fill(o: *ink.native.Owned, prompt: []const u32, last: bool) !void {
+     try o.model.reset(o.stream);
+     var at: usize = 0;
+     while (at < prompt.len) {
+-        const end = @min(at + o.model.promptRows(), prompt.len);
++        const end = ink.loop.chunkEnd(at, prompt.len, &.{}, o.model.promptRows(), o.backend.balance_prefill);
+         if (std.c.getenv("TF_INKLING2_PROMPT_TRIM")) |flag| if (flag[0] == '1') {
+             const keep_from = @max(at, @min(end -| 8, prompt.len -| (2047 + 8)));
+             o.model.trim_tail = keep_from - at;
+@@ -63,8 +63,31 @@ fn fill(o: *ink.native.Owned, prompt: []const u32, last: bool) !void {
+     }
+ }
+ 
++fn prefillPaging(gpu: check.Gpu, model: []const u8, context: u32) !ink.native.Paging {
++    const kv = @import("core").kv_pool;
++    var why: ink.capacity.ConfigWhy = .{};
++    var ck = try ink.capacity.Checkpoint.read(gpu.gpa, gpu.io, model, true, null, null, try gpu.ctx.capability(), &why);
++    const unified = (try gpu.ctx.attribute(.integrated)) != 0;
++    _ = ck.placeHostEmbed(ink.loop.hostEmbed(null, unified), unified);
++    ck.prompt_rows = ink.loop.promptRows(ck.exl3);
++    const bytes = try ck.allocationsMode(context, .fp8, true);
++    const layout: kv.Layout = .{
++        .fixed_bytes = bytes.stream(),
++        .token_bytes = bytes.global_kv_per_token,
++        .page_tokens = ink.native.page_tokens,
++        .snap_bytes = 0,
++    };
++    const count = layout.need(context, 0, ink.native.window_rows);
++    return .{
++        .layout = layout,
++        .pool = .{ .lanes = 1, .snaps = 0, .copied = 0, .pages = count },
++        .ready_bytes = bytes.weights() + bytes.state() + count * layout.pageBytes(),
++        .prompt_rows = ck.prompt_rows,
++    };
++}
++
+ /// Export the last prompt position's complete target distribution for cross-build comparisons.
+-pub fn prefillLogits(gpu: check.Gpu, model: []const u8, fixture: []const u8, output: []const u8) !void {
++pub fn prefillLogits(gpu: check.Gpu, model: []const u8, fixture: []const u8, output: []const u8, paged: bool) !void {
+     const a = gpu.gpa;
+     const data = try std.Io.Dir.cwd().readFileAlloc(gpu.io, fixture, a, .limited(1 << 22));
+     defer a.free(data);
+@@ -77,7 +100,15 @@ pub fn prefillLogits(gpu: check.Gpu, model: []const u8, fixture: []const u8, out
+     }
+     if (context == 0) return error.BadTeacherFixture;
+     const draft = if (std.c.getenv("TF_T1_ORACLE_DRAFTER")) |p| std.mem.span(p) else null;
+-    const loaded = try ink.native.open(a, gpu.io, gpu.ctx, model, null, .{ .context = context, .drafts = draft != null, .drafter = draft, .kv8 = true });
++    if (paged) context = @max(context, 65536);
++    const paging = if (paged) try prefillPaging(gpu, model, @intCast(context)) else null;
++    const loaded = try ink.native.open(a, gpu.io, gpu.ctx, model, null, .{
++        .context = context,
++        .drafts = paged or draft != null,
++        .drafter = draft,
++        .kv8 = true,
++        .paging = paging,
++    });
+     defer loaded.deinit(loaded.ctx);
+     const o = loaded.target;
+     o.model.capture_taps = draft != null;
+@@ -91,15 +122,41 @@ pub fn prefillLogits(gpu: check.Gpu, model: []const u8, fixture: []const u8, out
+     var writer = f.writer(gpu.io, &buffer);
+     try writer.interface.writeInt(u32, vocab, .little);
+     for (rows.value) |row| {
+-        try fill(o, row.prompt_ids, true);
+-        try o.stream.synchronize();
+-        try live.download(0, std.mem.sliceAsBytes(logits));
++        if (paged) {
++            try pagedPrefill(gpu, loaded, row, logits);
++        } else {
++            try fill(o, row.prompt_ids, true);
++            try o.stream.synchronize();
++            try live.download(0, std.mem.sliceAsBytes(logits));
++        }
+         try writer.interface.writeAll(std.mem.sliceAsBytes(logits));
+         std.debug.print("PREFILL LOGITS {s} rows={d} vocab={d}\n", .{ row.id, row.prompt_ids.len, vocab });
+     }
+     try writer.interface.flush();
+ }
+ 
++fn pagedPrefill(gpu: check.Gpu, loaded: ink.native.Loaded, row: Row, logits: []f32) !void {
++    const lanes = @import("lanes");
++    var request = try lanes.Stream.init(gpu.gpa, .{
++        .id = row.id,
++        .prompt = row.prompt_ids,
++        .drafts = false,
++        .max_new = @intCast(@max(256, row.generated_ids.len)),
++    });
++    defer request.deinit(gpu.gpa);
++    const b = loaded.backend;
++    defer b.release(&request);
++    while (!try b.vtable.prefill_step.?(b.ptr, &request, 0)) {}
++    const o = loaded.target;
++    const src = try o.backend.lastOf(&request);
++    try o.stream.synchronize();
++    try cuda.memory.download(gpu.d, src, std.mem.sliceAsBytes(logits));
++    const token = try b.read(try b.first(&request, row.prompt_ids.len));
++    std.debug.print("PAGED GREEDY {s} token={d}\n", .{ row.id, token });
++    for (row.generated_ids[0..row.generated_ids.len -| 1], 1..) |id, i|
++        _ = try b.read(try b.queue(&request, .{ .value = id }, row.prompt_ids.len + i));
++}
++
+ pub fn run(gpu: check.Gpu, model: []const u8, drafter: []const u8, fixture: []const u8) !void {
+     const a = gpu.gpa;
+     const data = try std.Io.Dir.cwd().readFileAlloc(gpu.io, fixture, a, .limited(1 << 22));
+-- 
+2.56.1
+

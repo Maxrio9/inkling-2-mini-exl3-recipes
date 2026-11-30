@@ -1,0 +1,358 @@
+From 20fc3eee489468c0bfdadcc49108a11a059c947b Mon Sep 17 00:00:00 2001
+From: Maxrio9 <70799635+Maxrio9@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 13:22:22 +0100
+Subject: [PATCH 6/9] inkling2 cuda: T6 opt-in FP16-accumulator EXL3 prompt
+ experts for RTX 30/40 (sm_86/sm_89)
+
+Track 6 of the v4 Part-2 work.
+
+RTX 30/40 cards have no mxf8f6f4, so Mini prompt experts there run the generic grouped EXL3 core
+path with FP32-accumulator m16n8k16 MMA. New portable image (sm_80+, built for 86/89/120/121)
+with mma.m16n8k16.f16.f16.f16.f16 into half accumulators, converted and added to FP32 every 32
+(or 64) K elements; routing, plan, scale rotations and Inkling's capped activation epilogue are
+unchanged. Opt-in: TF_INKLING2_F16ACC=1 (also forces it on sm_120 for testing).
+
+Verified by forcing it on RTX PRO 4500: KL vs v3 top-1 8/8, max 3.6e-9 (32-fold) / 2.2e-8
+(64-fold); accumulator peak 5.35 on the 8 KL prompts (FP16 limit 65,504); greedy 32/32 tokens;
+0 spills (167 regs sm_86/sm_89, 164 sm_120a/121a). Default stays OFF everywhere: on the RTX PRO
+4500 FP16-accumulate MMA runs at the FP32-accumulate rate (220.7-229.0 vs 226.8 TFLOPS) and the
+forced kernel is 23% slower (8K 3,227 vs 3,760 tok/s); GeForce Ampere/Ada run FP16-accumulate at
+2x, but no RTX 30/40 card was available to measure it.
+
+Credits: FP16-accumulate MMA with periodic FP32 folding from ExLlamaV3 hgemm_f16acc.cu and
+quant/exl3_gemm_inner.cuh (turboderp, MIT, clone b66aafc).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ zig/build/cuda_kernels.zig                    |  1 +
+ zig/kernels/cuda/exl3_grouped.cuh             | 54 ++++++++++++++++---
+ zig/kernels/cuda/inkling2/exl3_f16acc.cu      | 17 ++++++
+ zig/src/cuda/exl3_experts.zig                 |  4 +-
+ zig/src/cuda/kernels.zig                      |  1 +
+ .../families/inkling2/loop_exl3_experts.zig   | 27 ++++++++--
+ zig/src/platform/environment.zig              |  4 +-
+ zig/src/platform/environment_test.zig         |  4 ++
+ 8 files changed, 99 insertions(+), 13 deletions(-)
+ create mode 100644 zig/kernels/cuda/inkling2/exl3_f16acc.cu
+
+diff --git a/zig/build/cuda_kernels.zig b/zig/build/cuda_kernels.zig
+index 9e6b5ff6d2..1fe2352f29 100644
+--- a/zig/build/cuda_kernels.zig
++++ b/zig/build/cuda_kernels.zig
+@@ -169,6 +169,7 @@ pub const kernels = [_]Kernel{
+     .{ .name = "ricursive", .flags = glue }, // ours: Ripple's glue (embed, add-norms, output gate, FFN activation), glue.metal step for step
+     .{ .name = "ricursive_prep", .flags = glue }, // ours: Ripple's attention prep (q/k head norms, RoPE, K and V into rings or pages)
+     .{ .name = "inkling2_experts", .src = "inkling2/experts", .flags = &.{ "-O3", "--expt-relaxed-constexpr" } }, // ours: Inkling 2's grouped experts
++    .{ .name = "inkling2_exl3_f16acc", .src = "inkling2/exl3_f16acc", .flags = &.{"-O3"}, .min_sm = 80 },
+     .{ .name = "inkling2_exl3_batch", .src = "inkling2/exl3_batch", .flags = &.{"-O3"}, .arch_specific = true, .min_sm = 120 },
+     .{ .name = "inkling2_exl3_moe", .src = "inkling2/exl3_moe_fused", .flags = &.{ "-O3", "-std=c++20" }, .arch_specific = true, .min_sm = 80 },
+     .{ .name = "inkling2_modelopt", .src = "inkling2/modelopt", .flags = &.{ "-O3", "--expt-relaxed-constexpr" } }, // Mini packed experts on BF16 activations
+diff --git a/zig/kernels/cuda/exl3_grouped.cuh b/zig/kernels/cuda/exl3_grouped.cuh
+index c204893bd0..7df09a1406 100644
+--- a/zig/kernels/cuda/exl3_grouped.cuh
++++ b/zig/kernels/cuda/exl3_grouped.cuh
+@@ -1,4 +1,6 @@
+ // The grouped EXL3 experts' projection (tf_exl3_grouped_*), shared with the contract's baseline and planted faults.
++
++// FP16 folding: ExLlamaV3 b66aafc, hgemm_f16acc.cu, turboderp, MIT.
+ #pragma once
+ 
+ #include <cstdint>
+@@ -8,6 +10,8 @@
+ 
+ namespace tf_exl3 {
+ 
++static __device__ unsigned int f16acc_peak = 0;
++
+ // One projection's grouped arguments; the fields must stay in launch.zig add order.
+ struct GroupedArgs {
+     const half* x0; // fp16 [P, K], the rotated gate (or down) inputs
+@@ -27,11 +31,11 @@ struct GroupedArgs {
+ enum Load : int { PLAIN = 0, AHEAD = 1, SKIP = 2, STALE = 3, VECTOR = 4 };
+ 
+ // One warp's k tiles [kt0, kt0 + nkt) of an expert matrix for MT 16-member tiles: per-lane loads, the shared decode.
+-template <int CB, int K2, int NT, int LOAD, int MT = 1>
++template <int CB, int K2, int NT, int LOAD, int MT = 1, int FLUSH = 0, bool STATS = false>
+ __device__ __forceinline__ void warp_tiles(const uint32_t* T, int ntiles, int kt0, int nkt, int nt0,
+                                            const half* (&x0)[MT], const half* (&x1)[MT],
+                                            const int (&r0)[MT], const int (&r1)[MT], int lane,
+-                                           float (&acc)[MT][NT][2][4]) {
++                                           float (&acc)[MT][NT][2][4], float& peak) {
+     constexpr int TW = tile_words<K2>(), LW = lane_words<K2>();
+     bool ok0[MT], ok1[MT];
+ #pragma unroll
+@@ -39,6 +43,7 @@ __device__ __forceinline__ void warp_tiles(const uint32_t* T, int ntiles, int kt
+         ok0[m] = r0[m] >= 0;
+         ok1[m] = r1[m] >= 0;
+     }
++    uint32_t hacc[MT][NT][2][2] = {};
+     const size_t kstride = (size_t)ntiles * TW;
+     const uint32_t* tb = T + (size_t)kt0 * kstride + (size_t)nt0 * TW;
+     uint32_t nx[NT][LW];  // the next tile's words, in flight while this one decodes
+@@ -77,8 +82,36 @@ __device__ __forceinline__ void warp_tiles(const uint32_t* T, int ntiles, int kt
+             decode_lane<K2, CB>(w[j], lane, b0, b1);
+ #pragma unroll
+             for (int m = 0; m < MT; ++m) {
+-                mma16816(acc[m][j][0], a[m], b0);
+-                mma16816(acc[m][j][1], a[m], b1);
++                if constexpr (FLUSH == 0) {
++                    mma16816(acc[m][j][0], a[m], b0);
++                    mma16816(acc[m][j][1], a[m], b1);
++                } else {
++                    const uint32_t* b[2] = {b0, b1};
++#pragma unroll
++                    for (int h = 0; h < 2; ++h) {
++                        auto& d = hacc[m][j][h];
++                        asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 "
++                                     "{%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
++                                     : "+r"(d[0]), "+r"(d[1])
++                                     : "r"(a[m][0]), "r"(a[m][1]), "r"(a[m][2]), "r"(a[m][3]),
++                                       "r"(b[h][0]), "r"(b[h][1]));
++                        if constexpr (STATS) {
++                            const float2 v0 = __half22float2(*reinterpret_cast<half2*>(&d[0]));
++                            const float2 v1 = __half22float2(*reinterpret_cast<half2*>(&d[1]));
++                            const float v[4] = {v0.x, v0.y, v1.x, v1.y};
++#pragma unroll
++                            for (int c = 0; c < 4; ++c)
++                                peak = isnan(v[c]) ? INFINITY : fmaxf(peak, fabsf(v[c]));
++                        }
++                        if ((i + 1) % FLUSH == 0 || i + 1 == nkt) {
++                            const float2 lo = __half22float2(*reinterpret_cast<half2*>(&d[0]));
++                            const float2 hi = __half22float2(*reinterpret_cast<half2*>(&d[1]));
++                            acc[m][j][h][0] += lo.x; acc[m][j][h][1] += lo.y;
++                            acc[m][j][h][2] += hi.x; acc[m][j][h][3] += hi.y;
++                            d[0] = d[1] = 0;
++                        }
++                    }
++                }
+             }
+         }
+     }
+@@ -168,7 +201,7 @@ __device__ __forceinline__ void vector_tiles(const uint32_t* T, int ntiles, int
+ }
+ 
+ // Program (expert u, n block, split, member tile): 16 MT members times W_q over the split's K range, in warp order.
+-template <int CB, int NT, int W, int LOAD, int MT = 1>
++template <int CB, int NT, int W, int LOAD, int MT = 1, int FLUSH = 0, bool STATS = false>
+ __device__ __forceinline__ void grouped_body(const GroupedArgs a, int u, int nblock, int zz) {
+     if (u >= a.ucount[0]) return;
+     constexpr int M = 16 * MT;  // members a program
+@@ -222,6 +255,7 @@ __device__ __forceinline__ void grouped_body(const GroupedArgs a, int u, int nbl
+ #pragma unroll
+                 for (int c = 0; c < 4; ++c) acc[m][i][h][c] = 0.f;
+ 
++    float peak = 0.f;
+     __shared__ __align__(16) float red[W][M][NT * 16];
+     if constexpr (LOAD == VECTOR) {
+         __shared__ __align__(16) uint32_t stages[W][NT * tile_words<8>()];
+@@ -236,7 +270,7 @@ __device__ __forceinline__ void grouped_body(const GroupedArgs a, int u, int nbl
+         switch (k2) {
+ #define TF_EXL3X_CASE(K2_)                                                                                   \
+         case K2_:                                                                                                \
+-            warp_tiles<CB, K2_, NT, LOAD, MT>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0, r1, lane, acc);       \
++            warp_tiles<CB, K2_, NT, LOAD, MT, FLUSH, STATS>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0, r1, lane, acc, peak);       \
+             break;
+             TF_EXL3X_CASE(2)
+             TF_EXL3X_CASE(3)
+@@ -259,6 +293,14 @@ __device__ __forceinline__ void grouped_body(const GroupedArgs a, int u, int nbl
+         }
+     }
+ 
++    if constexpr (STATS) {
++#pragma unroll
++        for (int delta = 16; delta > 0; delta >>= 1) peak = fmaxf(peak, __shfl_down_sync(0xffffffffu, peak, delta));
++        if (lane == 0) {
++            const unsigned int bits = __float_as_uint(peak);
++            if (atomicMax(&f16acc_peak, bits) < bits) printf("F16ACC_PEAK %.9g\n", peak);
++        }
++    }
+ #pragma unroll
+     for (int m = 0; m < MT; ++m)
+ #pragma unroll
+diff --git a/zig/kernels/cuda/inkling2/exl3_f16acc.cu b/zig/kernels/cuda/inkling2/exl3_f16acc.cu
+new file mode 100644
+index 0000000000..44211634e4
+--- /dev/null
++++ b/zig/kernels/cuda/inkling2/exl3_f16acc.cu
+@@ -0,0 +1,17 @@
++// FP16 MMA folding idea: ExLlamaV3 b66aafc, hgemm_f16acc.cu, turboderp, MIT.
++#include "exl3_grouped.cuh"
++
++extern "C" __global__ void tf_ink2_exl3_f16acc_32(tf_exl3::GroupedArgs a) {
++    tf_exl3::grouped_body<tf_exl3::CB_MUL1, 4, 4, tf_exl3::PLAIN, 2, 2>(a, blockIdx.x, blockIdx.y, blockIdx.z);
++}
++extern "C" __global__ void tf_ink2_exl3_f16acc_64(tf_exl3::GroupedArgs a) {
++    tf_exl3::grouped_body<tf_exl3::CB_MUL1, 4, 4, tf_exl3::PLAIN, 2, 4>(a, blockIdx.x, blockIdx.y, blockIdx.z);
++}
++
++extern "C" __global__ void tf_ink2_exl3_f16acc_stats32(tf_exl3::GroupedArgs a) {
++    tf_exl3::grouped_body<tf_exl3::CB_MUL1, 4, 4, tf_exl3::PLAIN, 2, 2, true>(a, blockIdx.x, blockIdx.y, blockIdx.z);
++}
++
++extern "C" __global__ void tf_ink2_exl3_f16acc_stats64(tf_exl3::GroupedArgs a) {
++    tf_exl3::grouped_body<tf_exl3::CB_MUL1, 4, 4, tf_exl3::PLAIN, 2, 4, true>(a, blockIdx.x, blockIdx.y, blockIdx.z);
++}
+diff --git a/zig/src/cuda/exl3_experts.zig b/zig/src/cuda/exl3_experts.zig
+index c36868da6a..98c4ff25f9 100644
+--- a/zig/src/cuda/exl3_experts.zig
++++ b/zig/src/cuda/exl3_experts.zig
+@@ -62,6 +62,7 @@ pub const Items = struct {
+     resident: ?Resident = null, // one ordered item per expert
+     vector: bool = false,
+     no_assignment: bool = false,
++    f16acc: bool = false,
+ };
+ 
+ fn projectionGrid(resident: bool, items: usize, columns: usize, slices: usize) launch_.Dim3 {
+@@ -167,6 +168,7 @@ pub const Experts = struct {
+     live_combine: ?Function = null,
+     wide: Function = undefined, // tf_exl3_grouped_wide_2: 32-member items by 64 columns, mul1
+     x3ld: ?VectorLoads = null,
++    f16acc: ?Function = null,
+     short: ?Function = null, // tf_exl3_grouped_short_2: 8-member items by 128 columns, mul1
+     prefill_128: ?Function = null, // 128-member items, shared gate/up and down
+     prefill: ?Function = null, // tf_exl3_grouped_prefill_2: 64-member gate/up items by 64 columns, mul1
+@@ -274,7 +276,7 @@ pub const Experts = struct {
+         const use_vector = items and it.?.vector and resident == null and rows <= 128 and l.act_mode == 3 and
+             l.codebook == .mul1 and (tile == 8 or tile == 16 or tile == 32);
+         const vector = if (use_vector) e.x3ld else null;
+-        const proj = if (vector) |v| v.projection[if (tile == 8) 0 else if (tile == 16) 1 else 2] else if (resident) |r| r.down.function else switch (tile) {
++        const proj = if (items and it.?.f16acc and tile == 32 and l.act_mode == 3 and e.f16acc != null) e.f16acc.? else if (vector) |v| v.projection[if (tile == 8) 0 else if (tile == 16) 1 else 2] else if (resident) |r| r.down.function else switch (tile) {
+             8 => e.short orelse return error.TileNotBuilt,
+             16 => e.grouped[@backingInt(l.codebook)],
+             32, 64 => e.wide,
+diff --git a/zig/src/cuda/kernels.zig b/zig/src/cuda/kernels.zig
+index b14728ad1e..c35edc8daf 100644
+--- a/zig/src/cuda/kernels.zig
++++ b/zig/src/cuda/kernels.zig
+@@ -119,6 +119,7 @@ pub const inkling2_rows: []const u8 = if (available) &Blob("fatbin_inkling2_rows
+ pub const ricursive: []const u8 = if (available) &Blob("fatbin_ricursive").bytes else &.{};
+ pub const ricursive_prep: []const u8 = if (available) &Blob("fatbin_ricursive_prep").bytes else &.{};
+ pub const inkling2_experts: []const u8 = if (available) &Blob("fatbin_inkling2_experts").bytes else &.{};
++pub const inkling2_exl3_f16acc: []const u8 = if (available) &Blob("fatbin_inkling2_exl3_f16acc").bytes else &.{};
+ pub const inkling2_exl3_batch: []const u8 = if (available) &Blob("fatbin_inkling2_exl3_batch").bytes else &.{};
+ pub const inkling2_exl3_moe: []const u8 = if (available) &Blob("fatbin_inkling2_exl3_moe").bytes else &.{};
+ pub const inkling2_modelopt: []const u8 = if (available) &Blob("fatbin_inkling2_modelopt").bytes else &.{};
+diff --git a/zig/src/families/inkling2/loop_exl3_experts.zig b/zig/src/families/inkling2/loop_exl3_experts.zig
+index 72e4625c04..ffa5d5036e 100644
+--- a/zig/src/families/inkling2/loop_exl3_experts.zig
++++ b/zig/src/families/inkling2/loop_exl3_experts.zig
+@@ -244,6 +244,7 @@ pub const Kernels = struct {
+     main: ex.Experts,
+     mod: cuda.Module,
+     batch: ?cuda.Module,
++    f16acc: ?cuda.Module,
+     router: grouped.Router,
+     moe_fused: ?fused.Kernels = null,
+     resident: ?ex.Resident = null,
+@@ -259,7 +260,19 @@ pub const Kernels = struct {
+         errdefer mod.unload();
+         var batch: ?cuda.Module = null;
+         errdefer if (batch) |*image| image.unload();
++        var f16acc: ?cuda.Module = null;
++        errdefer if (f16acc) |*image| image.unload();
+         const sm = try d.currentCapability();
++        const use_f16acc = try @import("sys").environment.read(bool, "TF_INKLING2_F16ACC", false);
++        if (use_f16acc and (sm == 86 or sm == 89 or sm == 120)) {
++            f16acc = try cuda.Module.load(d, cuda.kernels.inkling2_exl3_f16acc);
++            const use64 = try @import("sys").environment.read(bool, "TF_INKLING2_F16ACC_64", false);
++            const stats = try @import("sys").environment.read(bool, "TF_INKLING2_F16ACC_STATS", false);
++            main.f16acc = try f16acc.?.function(if (stats and use64) "tf_ink2_exl3_f16acc_stats64" else if (stats) "tf_ink2_exl3_f16acc_stats32" else if (use64)
++                "tf_ink2_exl3_f16acc_64"
++            else
++                "tf_ink2_exl3_f16acc_32");
++        }
+         var resident: ?ex.Resident = null;
+         var gm: ?Gm = null;
+         var gm_wide: ?Gm = null;
+@@ -314,6 +327,7 @@ pub const Kernels = struct {
+             .main = main,
+             .mod = mod,
+             .batch = batch,
++            .f16acc = f16acc,
+             .router = router,
+             .moe_fused = moe_fused,
+             .resident = resident,
+@@ -328,6 +342,7 @@ pub const Kernels = struct {
+         if (k.moe_fused) |*f| f.mod.unload();
+         if (k.mx_scratch) |scratch| scratch.destroy();
+         if (k.batch) |*batch| batch.unload();
++        if (k.f16acc) |*image| image.unload();
+         k.mod.unload();
+         k.main.unload();
+     }
+@@ -387,7 +402,8 @@ pub fn run(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits: Bit
+     if (l.experts < 1 or l.experts > 512 or l.codebook != .mul1 or l.gu_stride != 0) return error.BadExperts;
+     if (bits.lo < 2 or bits.hi > 16 or bits.lo > bits.hi) return error.BadExpertBits; // core decodes 1 to 8 bits
+     const mini = l.dims == 2304 and l.width == 1152;
+-    if (rows >= gm_from and mini and bits.lo >= 4 and bits.hi <= 12 and wts != 0 and out != 0) {
++    const use_f16acc = e.main.f16acc != null and rows >= wide_from and mini;
++    if (!use_f16acc and rows >= gm_from and mini and bits.lo >= 4 and bits.hi <= 12 and wts != 0 and out != 0) {
+         if (e.gm) |gm| {
+             const selected = if (rows >= prefill_from) e.gm_wide orelse gm else gm;
+             return runGm(e, selected, s, l, caps, x, x_stride, x_dtype, pick, wts, rows, out, sc);
+@@ -396,11 +412,11 @@ pub fn run(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits: Bit
+     var c = l;
+     c.act_mode = 3;
+     c.caps = .{ caps.gate, caps.up };
+-    const large_prefill = rows >= large_prefill_from and e.main.prefill_128 != null and mini;
+-    const resident = if (!large_prefill and rows >= prefill_from and mini and
++    const large_prefill = !use_f16acc and rows >= large_prefill_from and e.main.prefill_128 != null and mini;
++    const resident = if (!use_f16acc and !large_prefill and rows >= prefill_from and mini and
+         bits.lo == 8 and bits.hi == 8) e.resident else null;
+     // A row selects each expert at most once. A rows-sized item contains every pair for that expert.
+-    const tile: usize = if (resident != null) rows else if (large_prefill) 128 else if (rows >= prefill_from and e.main.prefill != null)
++    const tile: usize = if (resident != null) rows else if (large_prefill) 128 else if (!use_f16acc and rows >= prefill_from and e.main.prefill != null)
+         64
+     else if (rows >= wide_from)
+         32
+@@ -413,7 +429,8 @@ pub fn run(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits: Bit
+         .plan = planAt(l, sc),
+         .tile = tile,
+         .resident = resident,
+-        .vector = mini and bits.lo >= 6 and bits.hi <= 8,
++        .f16acc = use_f16acc,
++        .vector = !use_f16acc and mini and bits.lo >= 6 and bits.hi <= 8,
+         .no_assignment = decode and rows * sc.slots <= grouped.small and sc.slots == 8 and e.main.live_combine != null,
+     };
+     try e.main.runWith(s, c, x, x_stride, x_dtype, pick, wts, rows, out, sc, 0, it);
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 2a9e99684b..e0b9e43dc8 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -43,6 +43,9 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_PREFILL_BALANCE", .scope = .cuda, .kind = .toggle, .forms = "balance Mini EXL3 prompt passes between cache marks" },
+     .{ .name = "TF_INKLING2_GATE_DOWN_FUSED", .scope = .cuda, .kind = .toggle, .forms = "fuse Mini prompt gate preparation and gate-down" },
+     .{ .name = "TF_INKLING2_PREFILL_ROWS", .scope = .cuda, .kind = .size, .only = &.{ 2048, 4096, 8192 }, .forms = "2048, 4096 or 8192 rows per Mini EXL3 CUDA prompt pass" },
++    .{ .name = "TF_INKLING2_F16ACC", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; experimental FP16 expert accumulators)" },
++    .{ .name = "TF_INKLING2_F16ACC_STATS", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (report FP16 accumulator peaks; diagnostic)" },
++    .{ .name = "TF_INKLING2_F16ACC_64", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; fold every 64 K elements)" },
+     .{ .name = "TF_INKLING2_PFDENSE", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1 on Blackwell; tiled Mini EXL3 dense prefill)" },
+     .{ .name = "TF_INKLING2_LAST_LOOP_KV", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; share looped-layer KV across passes)" },
+     .{ .name = "TF_INKLING2_HOST_EMBED", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1 on discrete GPUs, 0 on unified memory; map Mini's embedding from pinned host memory)" },
+@@ -595,7 +598,6 @@ pub fn refusal(a: std.mem.Allocator, environment: anytype, flags: Flags) !?[]con
+     }
+     return null;
+ }
+-
+ pub const Process = struct {
+     pub fn get(_: Process, name: [:0]const u8) ?[]const u8 {
+         return sys.getenv(name);
+diff --git a/zig/src/platform/environment_test.zig b/zig/src/platform/environment_test.zig
+index 627a0cc997..47997ca7dd 100644
+--- a/zig/src/platform/environment_test.zig
++++ b/zig/src/platform/environment_test.zig
+@@ -80,6 +80,10 @@ const valid = [_]Case{
+     .{ .name = "TF_INKLING2_EXL3_GM_WIDE", .raw = "1", .n = 1 },
+     .{ .name = "TF_INKLING2_PREFILL_BALANCE", .raw = "1", .n = 1 },
+     .{ .name = "TF_INKLING2_GATE_DOWN_FUSED", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_F16ACC", .raw = "0", .n = 0 },
++    .{ .name = "TF_INKLING2_F16ACC", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_F16ACC_STATS", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_F16ACC_64", .raw = "1", .n = 1 },
+     .{ .name = "TF_INKLING2_PFDENSE", .raw = "0", .n = 0 },
+     .{ .name = "TF_INKLING2_PFDENSE", .raw = "1", .n = 1 },
+     .{ .name = "TF_INKLING2_LAST_LOOP_KV", .raw = "0", .n = 0 },
+-- 
+2.56.1
+

@@ -5,8 +5,8 @@ https://github.com/Maxrio9/inkling-2-mini-exl3-recipes
 The recipes, launcher (start.sh), calculator (tools/) and documentation in this repository are
 licensed under the Apache License, Version 2.0 (see LICENSE).
 
-This repository contains no third-party code or weights. start.sh downloads the following, each
-under its own license:
+Apart from the engine patch series in patches/ (described below), this repository contains no
+third-party code or weights. start.sh downloads the following, each under its own license:
 
 Inkling 2 Mini
   https://huggingface.co/thinkingmachines/Inkling-2-Mini
@@ -36,3 +36,15 @@ DFlash2 drafter
   Version 2.0, with the modification notice in its README.
   DFlash2 builds on DFlash by z-lab (https://github.com/z-lab/dflash), MIT License,
   Copyright (c) 2026 Z Lab.
+
+Engine patch series (patches/tensorfold-v3/, patches/tensorfold-v4/, patches/tensorfold-v4-spark/)
+  Patches against the Maxrio9 TensorFold fork, under the engine's licenses (Apache License, Version
+  2.0; code written before TensorFold 0.6.0 keeps its MIT notice). The v4 series adapts ideas from:
+  - MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold patches 0020, 0023, 0024, 0027, 0028, 0029, 0030
+    (Copyright 2026 MiaAI-Lab, Apache License, Version 2.0; 0029/0030 contributed by plotarmordev).
+  - knapcio/Inkling-2-Mini-1x-DGX-Spark @ 426bc928f46a (Copyright (c) 2026 Zbigniew Majewski, MIT
+    License). Patch 0001 carries zig/src/families/inkling2/hotvocab.bin, the first 65,536 ids of its
+    ranked hot-vocabulary list, with the MIT license text in hotvocab.LICENSE.
+  - ExLlamaV3 (https://github.com/turboderp-org/exllamav3, Copyright (c) 2025 Turboderp, MIT License).
+  Each patch's commit message and the engine's THIRD_PARTY_NOTICES.md ("Inkling 2 Mini v4 sources")
+  name the exact source of every adapted part.

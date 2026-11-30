@@ -1,0 +1,247 @@
+From c4c4af8437d86d9d9b5a7e21452b5addf5367dc8 Mon Sep 17 00:00:00 2001
+From: Maxrio9 <70799635+Maxrio9@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 09:35:03 +0100
+Subject: [PATCH 12/16] inkling2 cuda: split decode gate up/norm across column
+ blocks
+
+At decode widths the controller gate's up half and RMS norm ran as one
+512-thread CTA a row, streaming the 590 KB of rank-64 forget/gain rows
+through a single SM (~22 us a call at c=1, 48 calls a token). They now run
+as two launches: the up values from 18 column blocks a row (and role) on
+many SMs into FP32 scratch, then the norm with gateUpNorm's own loop and
+reduction over those values. The scratch is the head's logits buffer
+(round_rows x vocab FP32), idle inside the layers, so no allocation or
+planner byte changes. Same values, same sums in the same order.
+
+Measured on DGX Spark (spark2, 4.0bpw):
+- c1 --no-drafts publish (prose, bracket HEAD / this / HEAD / this):
+  42.4 / 43.5 / 42.5 / 43.4 tok/s (+2.4%)
+- inkling2-mini-d2-parity: gate up plus norm byte-equal to gate + mix at
+  M=1/16/17/64/128 for both the one-CTA and the split form
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ zig/kernels/cuda/inkling2/loop_math.cu       | 61 ++++++++++++++++++++
+ zig/src/families/inkling2/loop_math_cuda.zig | 33 +++++++++--
+ zig/src/families/inkling2/loop_round.zig     |  6 +-
+ zig/tests/cuda/inkling2_mini_d2.zig          | 21 ++++---
+ 4 files changed, 106 insertions(+), 15 deletions(-)
+
+diff --git a/zig/kernels/cuda/inkling2/loop_math.cu b/zig/kernels/cuda/inkling2/loop_math.cu
+index 0efdbb9321..ad5594b2de 100644
+--- a/zig/kernels/cuda/inkling2/loop_math.cu
++++ b/zig/kernels/cuda/inkling2/loop_math.cu
+@@ -433,6 +433,54 @@ __device__ __forceinline__ void gateUpNorm(
+         if (col < C) out[row * C + col] = tobf(bf(norm[col]) * (values[j] * scale));
+     }
+ }
++// Decode rows: gateUpNorm in two launches. The values come from column blocks on many SMs (gateUpNorm streamed the
++// rank-64 forget/gain rows through one CTA a row); the norm then runs gateUpNorm's own loop and reduction over them.
++__device__ __forceinline__ void gateUpValues(const float* h, const float* m, const uint16_t* zeta, const uint16_t* forget,
++                                             const uint16_t* gain, float* values) {
++    using namespace ink2l;
++    constexpr int C = 2304;
++    const size_t row = blockIdx.x;
++    __shared__ float z[kRank];
++    if (threadIdx.x < kRank) z[threadIdx.x] = bf(zeta[row * kRank + threadIdx.x]);
++    __syncthreads();
++    const int i = static_cast<int>(blockIdx.y) * blockDim.x + threadIdx.x;
++    if (i < C) values[row * C + i] = gateUpValue(h + row * C, m + row * C, z, forget, gain, i);
++}
++
++__device__ __forceinline__ void normValues(const float* values, const uint16_t* norm, uint16_t* out, float eps) {
++    using namespace ink2l;
++    constexpr int C = 2304, Threads = 512;
++    const size_t row = blockIdx.x;
++    __shared__ float sh[32];
++    float sum[1] = {0.f};
++    float kept[(C + Threads - 1) / Threads];
++#pragma unroll
++    for (int j = 0; j < (C + Threads - 1) / Threads; ++j) {
++        const int col = threadIdx.x + j * Threads;
++        const float v = col < C ? values[row * C + col] : 0.f;
++        kept[j] = v;
++        sum[0] = __fadd_rn(sum[0], __fmul_rn(v, v));
++    }
++    blockSums<1>(sum, sh);
++    const float scale = rsqrtf(__fadd_rn(__fdiv_rn(sum[0], C), eps));
++#pragma unroll
++    for (int j = 0; j < (C + Threads - 1) / Threads; ++j) {
++        const int col = threadIdx.x + j * Threads;
++        if (col < C) out[row * C + col] = tobf(bf(norm[col]) * (kept[j] * scale));
++    }
++}
++
++extern "C" __global__ void __launch_bounds__(128)
++    tf_ink2_loop_gate_up_values(const float* h, const float* m, const uint16_t* zeta, const uint16_t* forget,
++                                const uint16_t* gain, float* values) {
++    gateUpValues(h, m, zeta, forget, gain, values);
++}
++
++extern "C" __global__ void __launch_bounds__(512)
++    tf_ink2_loop_gate_norm_values(const float* values, const uint16_t* norm, uint16_t* out, float eps) {
++    normValues(values, norm, out, eps);
++}
++
+ extern "C" __global__ void __launch_bounds__(512)
+     tf_ink2_loop_gate_up_norm(const float* h, const float* m, const uint16_t* zeta,
+                               const uint16_t* forget, const uint16_t* gain, const uint16_t* norm,
+@@ -467,6 +515,19 @@ tf_ink2_decode_gate_up_norm(const __grid_constant__ DecodeGates g, float eps) {
+     gateUpNorm(a.state, a.message, a.zeta, a.forget, a.gain, a.norm, a.out, eps);
+ }
+ 
++// values: [3][rows][2304] FP32 scratch, a role a plane.
++extern "C" __global__ void __launch_bounds__(128)
++tf_ink2_decode_gate_up_values(const __grid_constant__ DecodeGates g, float* values) {
++    const DecodeGateRole& a = g.roles[blockIdx.z];
++    gateUpValues(a.state, a.message, a.zeta, a.forget, a.gain, values + size_t(blockIdx.z) * gridDim.x * 2304);
++}
++
++extern "C" __global__ void __launch_bounds__(512)
++tf_ink2_decode_gate_norm_values(const __grid_constant__ DecodeGates g, const float* values, float eps) {
++    const DecodeGateRole& a = g.roles[blockIdx.y];
++    normValues(values + size_t(blockIdx.y) * gridDim.x * 2304, a.norm, a.out, eps);
++}
++
+ #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 1200
+ #include "loop_gate_tiles.cuh"
+ 
+diff --git a/zig/src/families/inkling2/loop_math_cuda.zig b/zig/src/families/inkling2/loop_math_cuda.zig
+index f73cc4d8ed..e7409f759e 100644
+--- a/zig/src/families/inkling2/loop_math_cuda.zig
++++ b/zig/src/families/inkling2/loop_math_cuda.zig
+@@ -31,7 +31,9 @@ pub const Kernels = struct {
+     gate_prepared_fn: cuda.Function,
+     gate_up_fn: cuda.Function,
+     gate_up_norm: cuda.Function,
+-    decode_gates: ?[2]cuda.Function = null,
++    gate_up_values: cuda.Function,
++    gate_norm_values: cuda.Function,
++    decode_gates: ?[4]cuda.Function = null,
+     gate_down_tiles: ?cuda.Function = null,
+     gate_down_fused: ?cuda.Function = null,
+     gate_up_tiles: ?cuda.Function = null,
+@@ -56,8 +58,10 @@ pub const Kernels = struct {
+             .gate_prepared_fn = try mod.function("tf_ink2_loop_gate_down_prepared"),
+             .gate_up_fn = try mod.function("tf_ink2_loop_gate_up"),
+             .gate_up_norm = try mod.function("tf_ink2_loop_gate_up_norm"),
++            .gate_up_values = try mod.function("tf_ink2_loop_gate_up_values"),
++            .gate_norm_values = try mod.function("tf_ink2_loop_gate_norm_values"),
+             .decode_gates = if (try @import("sys").environment.read(bool, "TF_INKLING2_DECODE_GATES", sm >= 120))
+-                .{ try mod.function("tf_ink2_decode_gate_down"), try mod.function("tf_ink2_decode_gate_up_norm") }
++                .{ try mod.function("tf_ink2_decode_gate_down"), try mod.function("tf_ink2_decode_gate_up_norm"), try mod.function("tf_ink2_decode_gate_up_values"), try mod.function("tf_ink2_decode_gate_norm_values") }
+             else
+                 null,
+             .gate_down_tiles = if (tiled) try mod.function("tf_ink2_loop_gate_down_tiles") else null,
+@@ -161,9 +165,18 @@ pub fn gate(
+ }
+ 
+ /// Decode controller followed by the single-source Mini RMSNorm.
+-pub fn gateNorm(k: *const Kernels, s: cuda.Stream, state: u64, message: u64, down: u64, forget: u64, gain: u64, zeta: u64, norm: u64, out: u64, rows: usize, eps: f32) !void {
++/// `values`: FP32 scratch of rows x 2304 for the split up/norm (0: the one-CTA-a-row kernel). Equal bits either way.
++pub fn gateNorm(k: *const Kernels, s: cuda.Stream, state: u64, message: u64, down: u64, forget: u64, gain: u64, zeta: u64, norm: u64, out: u64, rows: usize, eps: f32, values: u64) !void {
+     try gateDown(k, s, state, message, down, zeta, rows, rank / 2, 2304, eps);
+     var a: cuda.Args = .{};
++    if (values != 0) {
++        for ([_]u64{ state, message, zeta, forget, gain, values }) |v| a.add(v);
++        try go(k.gate_up_values, s, .{ .x = @intCast(rows), .y = 2304 / 128 }, 128, &a);
++        a = .{};
++        for ([_]u64{ values, norm, out }) |v| a.add(v);
++        a.add(eps);
++        return go(k.gate_norm_values, s, .{ .x = @intCast(rows) }, 512, &a);
++    }
+     for ([_]u64{ state, message, zeta, forget, gain, norm, out }) |v| a.add(v);
+     a.add(eps);
+     try go(k.gate_up_norm, s, .{ .x = @intCast(rows) }, 512, &a);
+@@ -183,12 +196,22 @@ pub const DecodeGateRole = extern struct {
+ const DecodeGates = extern struct { roles: [3]DecodeGateRole };
+ 
+ /// All three roles share the down and up/norm launches. Each keeps its original reduction tree.
+-pub fn gateNormRoles(f: [2]cuda.Function, s: cuda.Stream, roles: [3]DecodeGateRole, rows: u32, eps: f32) !void {
++/// `values`: FP32 scratch of 3 x rows x 2304 for the split up/norm launches (0: the one-CTA-a-row kernel).
++pub fn gateNormRoles(f: [4]cuda.Function, s: cuda.Stream, roles: [3]DecodeGateRole, rows: u32, eps: f32, values: u64) !void {
+     var a: cuda.Args = .{};
+     a.add(DecodeGates{ .roles = roles });
+     a.add(eps);
+     try go(f[0], s, .{ .x = rows, .y = rank / 2, .z = roles.len }, 256, &a);
+-    try go(f[1], s, .{ .x = rows, .y = roles.len }, 512, &a);
++    if (values == 0) return go(f[1], s, .{ .x = rows, .y = roles.len }, 512, &a);
++    a = .{};
++    a.add(DecodeGates{ .roles = roles });
++    a.add(values);
++    try go(f[2], s, .{ .x = rows, .y = 2304 / 128, .z = roles.len }, 128, &a);
++    a = .{};
++    a.add(DecodeGates{ .roles = roles });
++    a.add(values);
++    a.add(eps);
++    try go(f[3], s, .{ .x = rows, .y = roles.len }, 512, &a);
+ }
+ 
+ /// The down half alone: `pairs` rank pairs from the first (all 32 in `gate`; fewer only for a contract control).
+diff --git a/zig/src/families/inkling2/loop_round.zig b/zig/src/families/inkling2/loop_round.zig
+index 4f6ea1cd26..8741b4b742 100644
+--- a/zig/src/families/inkling2/loop_round.zig
++++ b/zig/src/families/inkling2/loop_round.zig
+@@ -223,7 +223,8 @@ pub fn executePrompt(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, image
+                         .out = m.s.normalized + role * norm_stride,
+                     };
+                 }
+-                try loop_math.gateNormRoles(f, s, args, @intCast(rows), c.eps);
++                // The head's logits buffer (round_rows x vocab FP32) is idle inside the layers: the split gate's values.
++                try loop_math.gateNormRoles(f, s, args, @intCast(rows), c.eps, m.s.logits);
+             } else {
+                 if (nq == 3) {
+                     try loop_math.ar(&k.loop, s, m.arBlocks(blocks, partial, query, m.s.raw, 3, true, rows));
+@@ -551,7 +552,8 @@ fn convResidual(m: *Model, k: *Kernels, s: cuda.Stream, parts: []const Part, vis
+ 
+ fn gateNorm(m: *Model, k: *Kernels, s: cuda.Stream, ctl: @import("loop_weights.zig").Controller, state: u64, message: u64, norm: u64, out: u64, rows: usize) !void {
+     const c = m.w.c.text;
+-    if (rows <= 128 and c.hidden == 2304) return loop_math.gateNorm(&k.loop, s, state, message, ctl.down, ctl.forget, ctl.gain, m.s.zeta, norm, out, rows, c.eps);
++    // Decode-width rows: the split up/norm launches with the idle logits buffer as scratch (rows x 2304 FP32).
++    if (rows <= 128 and c.hidden == 2304) return loop_math.gateNorm(&k.loop, s, state, message, ctl.down, ctl.forget, ctl.gain, m.s.zeta, norm, out, rows, c.eps, m.s.logits);
+     try loop_math.gate(&k.loop, s, state, message, ctl.down, ctl.forget, ctl.gain, m.s.zeta, m.s.gate_inputs, state, rows, c.hidden, c.eps);
+     try ops.mix(&k.glue, s, m.mixArgs(&.{}, state, 0, .{ norm, norm, norm }, out, 1, false, rows));
+ }
+diff --git a/zig/tests/cuda/inkling2_mini_d2.zig b/zig/tests/cuda/inkling2_mini_d2.zig
+index 6add64a56f..d2e807e105 100644
+--- a/zig/tests/cuda/inkling2_mini_d2.zig
++++ b/zig/tests/cuda/inkling2_mini_d2.zig
+@@ -127,6 +127,8 @@ fn gateNorm(gpu: check.Gpu, s: cuda.Stream, ops: *const ink.ops.Kernels, lm: *co
+     defer want.free();
+     var got = try cuda.DeviceBuffer.alloc(gpu.d, want.len);
+     defer got.free();
++    var values = try cuda.DeviceBuffer.alloc(gpu.d, rows * H * 4);
++    defer values.free();
+     const down = weights.ptr;
+     const forget = down + H * 64 * 2;
+     const gain = forget + H * 64 * 2;
+@@ -134,15 +136,18 @@ fn gateNorm(gpu: check.Gpu, s: cuda.Stream, ops: *const ink.ops.Kernels, lm: *co
+     for ([_]usize{ 1, 16, 17, 64, rows }) |r| {
+         try ink.loop_math_cuda.gate(lm, s, state.ptr, message.ptr, down, forget, gain, zeta.ptr, 0, raw.ptr, r, H, eps);
+         try ink.ops.mix(ops, s, .{ .partial = raw.ptr, .query = 0, .norm = @splat(norm), .out = want.ptr, .n_blocks = 0, .partial_bf16 = 0, .nq = 1, .rows = @intCast(r), .c = H, .eps = eps });
+-        try ink.loop_math_cuda.gateNorm(lm, s, state.ptr, message.ptr, down, forget, gain, zeta.ptr, norm, got.ptr, r, eps);
+-        try s.synchronize();
+-        var a = got;
+-        var b = want;
+-        a.len = r * H * 2;
+-        b.len = a.len;
+-        try same(gpu, "gate up plus norm BF16 outputs", a, b);
++        // Both forms: the one-CTA-a-row kernel and the split up/norm launches (values scratch).
++        for ([_]u64{ 0, values.ptr }) |scratch| {
++            try ink.loop_math_cuda.gateNorm(lm, s, state.ptr, message.ptr, down, forget, gain, zeta.ptr, norm, got.ptr, r, eps, scratch);
++            try s.synchronize();
++            var a = got;
++            var b = want;
++            a.len = r * H * 2;
++            b.len = a.len;
++            try same(gpu, "gate up plus norm BF16 outputs", a, b);
++        }
+     }
+-    check.pass("gate up plus norm 5/5 byte-equal at M=1/16/17/64/128", .{});
++    check.pass("gate up plus norm 10/10 byte-equal at M=1/16/17/64/128, one-CTA and split", .{});
+ }
+ 
+ fn sampled(gpu: check.Gpu, s: cuda.Stream, ops: *const ink.ops.Kernels, lm: *const ink.loop_math_cuda.Kernels) !void {
+-- 
+2.56.1
+

@@ -1,0 +1,70 @@
+From a7c506308fecc1269a16b30fc5dc3f8737edb592 Mon Sep 17 00:00:00 2001
+From: Maxrio9 <70799635+Maxrio9@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 04:43:23 +0100
+Subject: [PATCH 02/16] inkling2 cuda: launch grouped prompt-expert column
+ blocks of one item together
+
+The gm prompt-expert kernels ran one CTA per (expert item, 128-column
+block) with the item in grid x. Consecutive CTAs therefore belonged to
+different experts and each item's activation rows (up to 88 rows x 2304 B
+x 2 matrices for gate/up) were fetched again by each of its 9 (gate/up) or
+18 (down) column blocks, long after they had left the 24 MiB L2 of GB10:
+~0.7 GB of activation traffic per 2048-row gate/up pass against ~0.5 GB of
+weights. Column blocks now take grid x and items grid y, so an item's
+blocks run concurrently and share its rows through L2. The per-CTA
+arithmetic is unchanged; the opt-in MXFP8 scratch kernels keep their order.
+
+Measured on DGX Spark (spark2, 4.0bpw, FP8 KV, parallel 8, 2048-row
+passes), bracket L1 / this / L1, cold prefill tok/s (2 reps):
+- 8K   2,233.5 / 3,001.2 / 2,204.4  (+34.4%)
+- 32K  2,127.8 / 2,826.4 / 2,111.3  (+32.8%)
+- 128K 1,766.4 / 2,225.7 / 1,756.3  (+26.0%)
+- prefill8 (3 reps): 2,213.9 / 3,004.1 / 2,222.1 / 3,002.1
+KL oracle vs v3: top-1 8/8, max KL 1.16e-9 (gate 1e-3).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ zig/kernels/cuda/inkling2/exl3_prefill_gm.cuh   | 3 ++-
+ zig/src/families/inkling2/loop_exl3_experts.zig | 5 +++--
+ 2 files changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/zig/kernels/cuda/inkling2/exl3_prefill_gm.cuh b/zig/kernels/cuda/inkling2/exl3_prefill_gm.cuh
+index 8a4442bcc8..feaf1e199a 100644
+--- a/zig/kernels/cuda/inkling2/exl3_prefill_gm.cuh
++++ b/zig/kernels/cuda/inkling2/exl3_prefill_gm.cuh
+@@ -400,7 +400,8 @@ __device__ __forceinline__ void epilogue(const ProjectArgs& a, float* ep, const
+ template <int MATS, bool MX, int Rows, bool Ordered = false>
+ __device__ __forceinline__ void project(const ProjectArgs& a, uint8_t* ring, int* members) {
+     using C = Config<MATS, MX, Rows>;
+-    const int item = blockIdx.x, col = blockIdx.y;
++    // Column blocks of one item are adjacent in launch order, so its activation rows are re-read from L2.
++    const int item = blockIdx.y, col = blockIdx.x;
+     if (item >= a.counts[0]) return;
+     const int expert = a.items[3 * item];
+     if (expert >= a.experts) return;
+diff --git a/zig/src/families/inkling2/loop_exl3_experts.zig b/zig/src/families/inkling2/loop_exl3_experts.zig
+index 95742c799c..bb59380ca1 100644
+--- a/zig/src/families/inkling2/loop_exl3_experts.zig
++++ b/zig/src/families/inkling2/loop_exl3_experts.zig
+@@ -504,7 +504,8 @@ fn runGm(e: *const Kernels, gm: Gm, s: cuda.Stream, l: ex.Layer, caps: Caps, x:
+         args.add(ptr.?);
+     }
+     try launch.launch(if (mx) |kernels| kernels.gateup else gm.gateup, .{
+-        .grid = .{ .x = items, .y = @intCast(l.width / Gm.cols), .z = if (mx != null) 2 else 1 },
++        // The gm kernels take column blocks in x (an item's blocks run together); the MXFP8 scratch kernels take items in x.
++        .grid = if (mx != null) .{ .x = items, .y = @intCast(l.width / Gm.cols), .z = 2 } else .{ .x = @intCast(l.width / Gm.cols), .y = items },
+         .block = .{ .x = Gm.threads },
+         .shared = if (mx != null) MxExperts.gate_shared else gm.gate_shared,
+     }, s, &args);
+@@ -527,7 +528,7 @@ fn runGm(e: *const Kernels, gm: Gm, s: cuda.Stream, l: ex.Layer, caps: Caps, x:
+         args.add(ptr.?);
+     }
+     try launch.launch(if (mx) |kernels| kernels.down else gm.down, .{
+-        .grid = .{ .x = items, .y = @intCast(l.dims / Gm.cols) },
++        .grid = if (mx != null) .{ .x = items, .y = @intCast(l.dims / Gm.cols) } else .{ .x = @intCast(l.dims / Gm.cols), .y = items },
+         .block = .{ .x = Gm.threads },
+         .shared = if (mx != null) MxExperts.shared else gm.down_shared,
+     }, s, &args);
+-- 
+2.56.1
+

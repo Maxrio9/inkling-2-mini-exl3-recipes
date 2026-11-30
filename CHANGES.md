@@ -1,5 +1,13 @@
 # Changes
 
+## v4 (`inkling2-mini-exl3-v4`, engine branch `inkling2-mini` @ `0d3eea0dd7`)
+
+- **Prefill:** DGX Spark cold prefill +65–70% vs v3 (8K 2,016 → 3,425, 32K 1,900 → 3,233, 128K 1,542 → 2,541 tok/s); RTX PRO 4500 +49–51% (8K 4,630 → 7,013, 32K 4,374 → 6,498). The EXL3 expert kernels were instruction-issue bound (trellis decode + FP8 re-quantisation); v4 removes that work, widens expert tiles, computes relative bias inside prompt attention, adds a far-tile path for global attention and trims the last prompt visit.
+- **Decode:** cross-stream batched attention/bias/convolutions; RTX PRO 4500 c=16 ~300 → ~518 tok/s, c=1 prose 115 → 134, code 150 → 173; DGX Spark c=16 166 → 224, c=1 51 → 55 / 61 → 67.
+- **Up to 64 streams** with an explicit `--parallel` (was 16); DGX Spark c=64 ~418 tok/s aggregate.
+- **Opt-in:** deterministic arithmetic, hot-vocabulary draft head, fused decode MoE, FP16-accumulator prefill for RTX 30/40 (unmeasured there), lossy FP8 target head / FP8 QK.
+- Card presets and capacities unchanged; `./start.sh` installs v4 automatically. Patch series: `patches/tensorfold-v4/` (v3 → v4 kernels) and `patches/tensorfold-v4-spark/` (DGX Spark hill-climb on the fork line). Sources and licenses in NOTICE.
+
 ## v3 (`inkling2-mini-exl3-v3`)
 
 - **Blackwell MXFP8 EXL3 prefill & fused decode engine:** Single-pass zero-scratch `mxf8f6f4` EXL3 grouped experts, full-M `pfdense` + lazy 8 MiB dense MXFP8 scratch (`>=20 GiB` GPUs), BF16 tensor-core loop gates & router, 8-warp 2-stage `cp.async` FP8 KV prompt attention, batched concurrent DFlash2 (`c=1..16`), 4-segment `x3seg` Q/K/V/gate + PDL, coalesced `x3ld` decode experts, fused `gate_up + RMSNorm`, and BF16 tensor-core sampled unembed.

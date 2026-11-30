@@ -1,0 +1,151 @@
+From 3e1afba2266415cb6b3c4905c60a131f328045e8 Mon Sep 17 00:00:00 2001
+From: Maxrio9 <70799635+Maxrio9@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 07:50:35 +0100
+Subject: [PATCH 07/16] inkling2 cuda: raise the explicit Mini stream cap to 64
+
+Aggregate decode on GB10 keeps growing past 32 streams: a plain round
+already reads most routed experts of every layer visit, so more streams
+add tokens for little more expert traffic. The Mini cap (loop.max_slots
+and the batched decode attention/convolution part tables) goes from 32 to
+64; 64 decode parts are 3,584 bytes by value, so launch.Args.max_bytes
+grows from 2,048 to 4,096 (inside the 4 KiB kernel parameter limit).
+Servers without --parallel still take at most 16 streams.
+
+Measured on DGX Spark (spark2, 4.0bpw, FP8 KV, FP8 DFlash2, bench-publish
+T=0.7 top_k=20 thinking on, 400 tokens, --parallel 64), aggregate tok/s
+prose / code: c32 303.8 / 299.4, c48 364.2 / 352.9, c64 412.6 / 396.7
+(64 streams at a 65,536-token window: 84.2 GiB with pages as needed,
+under the 88 GB cap).
+Greedy parity (128 tokens, --parallel 64): c32 and c64 plain and drafted
+identical to solo (8,192/8,192 tokens at c64).
+Planner (Spark tier --parallel 8, 16 GB tier): context, pool tokens,
+prompt rows and admission unchanged; fixed scratch +2,304 B against v4
+(paged attention segment descriptors for 64 streams).
+Tests: test-kernel-contract, test-inkling2-cuda-host (apart from the
+dense-scratch case that already fails on v4), test-inkling2-host,
+test-cli-memory-host.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ zig/kernels/cuda/inkling2/decode_attention.cuh | 2 +-
+ zig/kernels/cuda/inkling2/decode_conv.cuh      | 2 +-
+ zig/src/cli/plan.zig                           | 2 +-
+ zig/src/cuda/launch.zig                        | 2 +-
+ zig/src/families/inkling2/cuda_native.zig      | 4 ++--
+ zig/src/families/inkling2/loop.zig             | 6 +++---
+ zig/src/native/cuda_mini_capacity.zig          | 8 ++++----
+ 7 files changed, 13 insertions(+), 13 deletions(-)
+
+diff --git a/zig/kernels/cuda/inkling2/decode_attention.cuh b/zig/kernels/cuda/inkling2/decode_attention.cuh
+index 27039d5959..73cad1d9f9 100644
+--- a/zig/kernels/cuda/inkling2/decode_attention.cuh
++++ b/zig/kernels/cuda/inkling2/decode_attention.cuh
+@@ -14,7 +14,7 @@ struct DecodePart {
+ };
+ 
+ struct DecodeParts {
+-    DecodePart part[32];
++    DecodePart part[64];  // 3,584 bytes by value: launch.Args.max_bytes
+ };
+ 
+ template <typename Cache, bool Dynamic>
+diff --git a/zig/kernels/cuda/inkling2/decode_conv.cuh b/zig/kernels/cuda/inkling2/decode_conv.cuh
+index 5321da83dc..198b9d4dc7 100644
+--- a/zig/kernels/cuda/inkling2/decode_conv.cuh
++++ b/zig/kernels/cuda/inkling2/decode_conv.cuh
+@@ -11,7 +11,7 @@ struct ConvPart {
+ };
+ 
+ struct ConvParts {
+-    ConvPart part[32];
++    ConvPart part[64];
+ };
+ 
+ extern "C" __global__ void __launch_bounds__(128)
+diff --git a/zig/src/cli/plan.zig b/zig/src/cli/plan.zig
+index 7b2fcf8669..79dfe455d1 100644
+--- a/zig/src/cli/plan.zig
++++ b/zig/src/cli/plan.zig
+@@ -361,7 +361,7 @@ test "plan device arguments reject incomplete and out-of-range values" {
+         &.{ "Org/Test", "--device-mib", "0", "--parallel", "1" },
+         &.{ "Org/Test", "--device-mib", "17592186044416", "--parallel", "1" },
+         &.{ "Org/Test", "--device-mib", "16303", "--parallel", "0" },
+-        &.{ "Org/Test", "--device-mib", "16303", "--parallel", "33" },
++        &.{ "Org/Test", "--device-mib", "16303", "--parallel", "65" },
+         &.{ "Org/Test", "--device-mib", "16303", "--parallel", "auto" },
+         &.{ "Org/Test", "--device-mib", "16303", "--parallel", "1", "--compute-capability", "8.9" },
+         &.{ "Org/Test", "--device-mib", "16303", "--parallel", "1", "--free-mib", "16304" },
+diff --git a/zig/src/cuda/launch.zig b/zig/src/cuda/launch.zig
+index f280a0de07..a7176e80ac 100644
+--- a/zig/src/cuda/launch.zig
++++ b/zig/src/cuda/launch.zig
+@@ -20,7 +20,7 @@ pub fn rowThreads(rows: usize, many: u32, few: u32) u32 {
+ /// Argument values in kernel order; each must have exactly the C type of its kernel parameter.
+ pub const Args = struct {
+     pub const max_args = 48;
+-    pub const max_bytes = 2048;
++    pub const max_bytes = 4096; // within the 4 KiB kernel parameter limit; Mini's 64 decode parts take 3,584
+ 
+     storage: [max_bytes]u8 align(16) = undefined,
+     offsets: [max_args]u16 = undefined,
+diff --git a/zig/src/families/inkling2/cuda_native.zig b/zig/src/families/inkling2/cuda_native.zig
+index 86103f69b7..0eb8cf05ea 100644
+--- a/zig/src/families/inkling2/cuda_native.zig
++++ b/zig/src/families/inkling2/cuda_native.zig
+@@ -399,7 +399,7 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
+         error.Inkling2CacheRoom => "the CUDA memory budget cannot fit Mini’s working state and KV cache: lower --context or free device memory",
+         error.Inkling2AllocationMismatch => "Mini CUDA tracked allocation differs from its capacity plan",
+         error.Inkling2CapturedKernels => "Inkling 2 Mini runs the engine's own kernels: unset TENSORFOLD_CUDA_KERNELS",
+-        error.Inkling2TooManyStreams => "Inkling 2 Mini on CUDA holds at most 32 streams: lower --parallel",
++        error.Inkling2TooManyStreams => "Inkling 2 Mini on CUDA holds at most 64 streams: lower --parallel",
+         error.ChainsOnly => "Inkling 2 Mini supports only non-branching text drafts",
+         else => null,
+     };
+@@ -409,7 +409,7 @@ test "Mini native registration and refusal wording are explicit" {
+     _ = dflash_weights;
+     try std.testing.expectEqualStrings("inkling2_loop", model_type);
+     try std.testing.expect(max_segments == 1 and prompt_rows == 8192 and window_rows == 16);
+-    try std.testing.expectEqual(32, engine.max_slots); // the stream cap explain() names
++    try std.testing.expectEqual(64, engine.max_slots); // the stream cap explain() names
+     try std.testing.expectEqual(16, @import("loop.zig").auto_slots); // streams without --parallel
+     for ([_]anyerror{ error.Inkling2LoopOneRankOnly, error.Inkling2LoopTextOnly, error.Inkling2DraftNeedsExl3, error.Inkling2CapturedKernels, error.Inkling2TooManyStreams }) |err| {
+         try std.testing.expect(explain(null, err) != null);
+diff --git a/zig/src/families/inkling2/loop.zig b/zig/src/families/inkling2/loop.zig
+index 8da9e4eac1..fb7074c47a 100644
+--- a/zig/src/families/inkling2/loop.zig
++++ b/zig/src/families/inkling2/loop.zig
+@@ -10,9 +10,9 @@ pub fn validateLoad(c: *const config.Config, rank: usize, images: bool) !void {
+     if (lp.gate_rank != 64) return error.UnsupportedLoopGateRank;
+ }
+ 
+-/// The most streams a server may hold with an explicit --parallel. 32 streams read each routed expert about once a
+-/// plain round on GB10, nearly the bytes 16 streams read, so aggregate decode grows with them (c32 ~305 tok/s).
+-pub const max_slots = 32;
++/// The most streams a server may hold with an explicit --parallel. From 16 streams on, a plain round on GB10 reads
++/// most routed experts of every visit, so aggregate decode grows with streams (c16 ~220, c32 ~305, c64 ~410 tok/s).
++pub const max_slots = 64;
+ /// The streams a server takes when --parallel is not given (unchanged from the former cap of 16).
+ pub const auto_slots = 16;
+ pub const modelopt_prompt_rows: usize = 2048;
+diff --git a/zig/src/native/cuda_mini_capacity.zig b/zig/src/native/cuda_mini_capacity.zig
+index 4caa912907..6190f31f5f 100644
+--- a/zig/src/native/cuda_mini_capacity.zig
++++ b/zig/src/native/cuda_mini_capacity.zig
+@@ -337,10 +337,10 @@ test "Mini capacity: four-stream DFlash2 reports its own weight, KV, scratch and
+     const pool: budget.Pool = .{ .total = 32 * gib, .free = 31 * gib, .reserve = 4 * gib, .limit = null, .unified = false };
+     const q: Query = .{ .parallel = 4, .context = 8704, .format = .fp8, .cache_entries = 0 };
+     for ([_]struct { weights: u64, ready: u64, fp8_head: bool }{
+-        .{ .weights = 989_966_848, .ready = 17_102_792_176, .fp8_head = false },
+-        .{ .weights = 988_977_664, .ready = 17_101_802_992, .fp8_head = false },
+-        .{ .weights = 624_644_608, .ready = 16_737_469_936, .fp8_head = true },
+-        .{ .weights = 623_655_424, .ready = 16_736_480_752, .fp8_head = true },
++        .{ .weights = 989_966_848, .ready = 17_102_793_712, .fp8_head = false },
++        .{ .weights = 988_977_664, .ready = 17_101_804_528, .fp8_head = false },
++        .{ .weights = 624_644_608, .ready = 16_737_471_472, .fp8_head = true },
++        .{ .weights = 623_655_424, .ready = 16_736_482_288, .fp8_head = true },
+     }) |row| {
+         ck.draft_arena = row.weights;
+         ck.draft_fp8_head = row.fp8_head;
+-- 
+2.56.1
+

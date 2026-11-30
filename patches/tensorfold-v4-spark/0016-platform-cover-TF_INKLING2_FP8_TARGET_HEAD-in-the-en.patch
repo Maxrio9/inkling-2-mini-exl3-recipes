@@ -1,0 +1,31 @@
+From 0d3eea0dd7f617c958af1b4b565085407e72838e Mon Sep 17 00:00:00 2001
+From: Maxrio9 <70799635+Maxrio9@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 11:26:36 +0100
+Subject: [PATCH 16/16] platform: cover TF_INKLING2_FP8_TARGET_HEAD in the
+ environment forms test
+
+a98526902 registered the opt-in flag without a valid-form entry, so the
+"valid forms remain raw numbers" test failed. Test-only; the served
+binary is unchanged. zig build test now fails only the two cases that
+already fail on v4 (README version examples, Mini dense-scratch capacity).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ zig/src/platform/environment_test.zig | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/zig/src/platform/environment_test.zig b/zig/src/platform/environment_test.zig
+index 78aafab22a..44cccd97ef 100644
+--- a/zig/src/platform/environment_test.zig
++++ b/zig/src/platform/environment_test.zig
+@@ -95,6 +95,7 @@ const valid = [_]Case{
+     .{ .name = "TF_INKLING2_DECODE_KV_CONV_PREP", .raw = "1", .n = 1 },
+     .{ .name = "TF_INKLING2_DECODE_GATES", .raw = "1", .n = 1 },
+     .{ .name = "TF_INKLING2_EXPERT_SENTINEL", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_FP8_TARGET_HEAD", .raw = "1", .n = 1 },
+     .{ .name = "TF_INKLING2_VERIFY_CAP", .raw = "1", .n = 1 },
+     .{ .name = "TF_INKLING2_VERIFY_GRAPHS", .raw = "1", .n = 1 },
+     .{ .name = "TF_INKLING2_DRAFT_FP8_LAYERS", .raw = "1", .n = 1 },
+-- 
+2.56.1
+

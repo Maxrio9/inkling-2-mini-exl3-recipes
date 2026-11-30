@@ -1,0 +1,104 @@
+From aefe33659f0ce17ef71ada3a491c75c883f5df34 Mon Sep 17 00:00:00 2001
+From: Maxrio9 <70799635+Maxrio9@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 05:32:12 +0100
+Subject: [PATCH 03/16] inkling2 cuda: 176-row items for the grouped
+ prompt-expert down projection
+
+The wide down kernel holds one accumulator tile a warp (44 floats at 88
+rows), so it can take 176-row items at the same two CTAs an SM; each
+expert's EXL3 down tiles are then decoded and requantised about half as
+often at 2048-row passes (~128 rows an expert). Gate/up keeps 88-row items
+(its 88 accumulators already fill the 128-register budget; 128-row items at
+one CTA an SM were 17% slower). Gate/up's output is indexed by pair, so the
+down projection routes the same pairs a second time into 176-row items
+between the two launches.
+
+Measured on DGX Spark (spark2, 4.0bpw, 2048-row passes):
+- nsys 8K: gm down 443.4 -> 417.6 ms (189 launches), gate/up unchanged
+- cold 8K prefill (3 reps), bracket L2 / this / L2 / this:
+  2,999.7 / 3,026.5 / 3,007.5 / 3,029.9 tok/s (+0.8%)
+- KL oracle vs v3: top-1 8/8, max KL 2.32e-8 (gate 1e-3)
+128 registers, no spills; test-kernel-contract passes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ zig/kernels/cuda/inkling2/exl3_batch.cu         |  2 ++
+ zig/src/families/inkling2/loop_exl3_experts.zig | 15 ++++++++++++---
+ 2 files changed, 14 insertions(+), 3 deletions(-)
+
+diff --git a/zig/kernels/cuda/inkling2/exl3_batch.cu b/zig/kernels/cuda/inkling2/exl3_batch.cu
+index 4b1c21a8d5..0650a0aa43 100644
+--- a/zig/kernels/cuda/inkling2/exl3_batch.cu
++++ b/zig/kernels/cuda/inkling2/exl3_batch.cu
+@@ -81,6 +81,8 @@ INK2_GM_ENTRY(tf_ink2_exl3_gm_down_mxfp8, 1, true, ink2_gm::BM, false)
+ INK2_GM_ENTRY(tf_ink2_exl3_gm_down_mxfp8_ordered, 1, true, ink2_gm::BM, true)
+ INK2_GM_ENTRY(tf_ink2_exl3_gm_gateup_mxfp8_wide, 2, true, 88, false)
+ INK2_GM_ENTRY(tf_ink2_exl3_gm_down_mxfp8_wide, 1, true, 88, false)
++// Down holds one accumulator tile, so it takes 176-row items (its own plan): fewer re-decoded weight tiles.
++INK2_GM_ENTRY(tf_ink2_exl3_gm_down_mxfp8_wide176, 1, true, 176, false)
+ #undef INK2_GM_ENTRY
+ 
+ extern "C" __global__ void __launch_bounds__(128) tf_ink2_exl3_gm_combine(
+diff --git a/zig/src/families/inkling2/loop_exl3_experts.zig b/zig/src/families/inkling2/loop_exl3_experts.zig
+index bb59380ca1..2feebc713d 100644
+--- a/zig/src/families/inkling2/loop_exl3_experts.zig
++++ b/zig/src/families/inkling2/loop_exl3_experts.zig
+@@ -26,12 +26,14 @@ const Gm = struct {
+     gateup: cuda.Function,
+     down: cuda.Function,
+     rows: u32,
++    down_rows: u32, // the down kernel's item rows; a second plan when it differs from `rows`
+     gate_shared: u32,
+     down_shared: u32,
+     combine: ?cuda.Function,
+ 
+     const tile = 64;
+     const wide_tile = 88;
++    const wide_down_tile = 176;
+     const cols = 128;
+     const threads = 256;
+ 
+@@ -43,15 +45,17 @@ const Gm = struct {
+                 const rot = try image.function("tf_ink2_exl3_rot" ++ suffix);
+                 const rows: u32 = if (wide) wide_tile else tile;
+                 const gate = try image.function(if (wide) "tf_ink2_exl3_gm_gateup_mxfp8_wide" else "tf_ink2_exl3_gm_gateup" ++ suffix);
+-                const down = try image.function(if (wide) "tf_ink2_exl3_gm_down_mxfp8_wide" else if (ordered) "tf_ink2_exl3_gm_down" ++ suffix ++ "_ordered" else "tf_ink2_exl3_gm_down" ++ suffix);
++                const down_rows: u32 = if (wide) wide_down_tile else rows;
++                const down = try image.function(if (wide) "tf_ink2_exl3_gm_down_mxfp8_wide176" else if (ordered) "tf_ink2_exl3_gm_down" ++ suffix ++ "_ordered" else "tf_ink2_exl3_gm_down" ++ suffix);
+                 const gate_shared = sharedBytes(2, selected, rows);
+-                const down_shared = sharedBytes(1, selected, rows);
++                const down_shared = sharedBytes(1, selected, down_rows);
+                 if (selected == .mxfp8) try gate.allowDynamicShared(gate_shared);
+                 return .{
+                     .rot = rot,
+                     .gateup = gate,
+                     .down = down,
+                     .rows = rows,
++                    .down_rows = down_rows,
+                     .gate_shared = gate_shared,
+                     .down_shared = down_shared,
+                     .combine = if (ordered) try image.function("tf_ink2_exl3_gm_combine") else null,
+@@ -517,6 +521,11 @@ fn runGm(e: *const Kernels, gm: Gm, s: cuda.Stream, l: ex.Layer, caps: Caps, x:
+         const dst: cuda.DeviceBuffer = .{ .d = s.d, .ptr = out, .len = rows * l.dims * 4, .borrowed = true };
+         try dst.fill32(0, s.handle);
+     }
++    const down_items: u32 = if (mx == null and gm.down_rows != gm.rows) blk: {
++        // Gate/up's output is indexed by pair, so down may group the same pairs into its own, longer items.
++        try e.router.route(s, pick, pairs, l.experts + 1, gm.down_rows, plan);
++        break :blk @intCast(grouped.maxItems(pairs, l.experts + 1, gm.down_rows));
++    } else items;
+     project.x0 = sc.xd;
+     project.t0 = l.down;
+     project.k2_0 = l.down_k2;
+@@ -528,7 +537,7 @@ fn runGm(e: *const Kernels, gm: Gm, s: cuda.Stream, l: ex.Layer, caps: Caps, x:
+         args.add(ptr.?);
+     }
+     try launch.launch(if (mx) |kernels| kernels.down else gm.down, .{
+-        .grid = if (mx != null) .{ .x = items, .y = @intCast(l.dims / Gm.cols) } else .{ .x = @intCast(l.dims / Gm.cols), .y = items },
++        .grid = if (mx != null) .{ .x = items, .y = @intCast(l.dims / Gm.cols) } else .{ .x = @intCast(l.dims / Gm.cols), .y = down_items },
+         .block = .{ .x = Gm.threads },
+         .shared = if (mx != null) MxExperts.shared else gm.down_shared,
+     }, s, &args);
+-- 
+2.56.1
+

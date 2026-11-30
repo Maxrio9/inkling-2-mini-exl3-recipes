@@ -1,0 +1,39 @@
+From f5a94bbc84f4ec2f162c191df4831a4d2d1f9257 Mon Sep 17 00:00:00 2001
+From: Maxrio9 <70799635+Maxrio9@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 10:31:54 +0100
+Subject: [PATCH 14/16] inkling2 cuda: one-row decode rounds on the short
+ expert tiles too
+
+A one-row decode round (plain decode, a verify without drafts, the first
+token after a prompt) routes 8 pairs to 8 experts, one member each, but
+still took the 16-member x3ld tiles. It now takes the 8-member short
+tiles like rounds of 2 to 8 rows (when the short kernel is loaded:
+sm_120 and sm_121).
+
+Measured on DGX Spark (spark2, 4.0bpw):
+- c1 --no-drafts publish (prose, bracket HEAD / this / HEAD / this):
+  43.2 / 44.6 / 43.3 / 44.4 tok/s (+2.9%)
+Greedy parity (128 tokens): solo drafted == plain; c4 plain and drafted
+identical to solo.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ zig/src/families/inkling2/loop_exl3_experts.zig | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/zig/src/families/inkling2/loop_exl3_experts.zig b/zig/src/families/inkling2/loop_exl3_experts.zig
+index 8d58a9be6c..92478dd145 100644
+--- a/zig/src/families/inkling2/loop_exl3_experts.zig
++++ b/zig/src/families/inkling2/loop_exl3_experts.zig
+@@ -443,7 +443,7 @@ pub fn run(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits: Bit
+         64
+     else if (rows >= wide_from)
+         32
+-    else if (rows > 1 and rows <= 8 and e.main.short != null)
++    else if (rows >= 1 and rows <= 8 and e.main.short != null)
+         8
+     else
+         16;
+-- 
+2.56.1
+

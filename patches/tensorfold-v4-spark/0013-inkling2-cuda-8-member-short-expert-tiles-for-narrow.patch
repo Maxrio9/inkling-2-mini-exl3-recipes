@@ -1,0 +1,40 @@
+From 09d74a31e623fe8139c70595d592fefcc1544a93 Mon Sep 17 00:00:00 2001
+From: Maxrio9 <70799635+Maxrio9@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 10:01:46 +0100
+Subject: [PATCH 13/16] inkling2 cuda: 8-member short expert tiles for narrow
+ decode rounds on sm_121
+
+Decode rounds of 2 to 8 rows (a drafted c=1 verify, a plain c=2..8 round)
+group their expert pairs into 8-member items when the short grouped kernel
+is loaded; it was loaded on sm_120 only, so DGX Spark (sm_121) ran these
+rounds through the 16-member x3ld tiles with mostly empty member slots.
+sm_121 now loads it too.
+
+Measured on DGX Spark (spark2, 4.0bpw, FP8 KV, FP8 DFlash2, bench-publish
+T=0.7 top_k=20 thinking on, 400 tokens, 2 arms x 2 runs, medians):
+- c1 prose 54.7 -> 56.2, code 65.65 -> 67.0 tok/s
+- c4 prose 109.05 -> 111.45, code 111.05 -> 117.3 tok/s
+Greedy parity (128 tokens): solo drafted == plain, c4 and c8 plain and
+drafted identical to solo (1,024/1,024 at c8).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ zig/src/families/inkling2/loop_exl3_experts.zig | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/zig/src/families/inkling2/loop_exl3_experts.zig b/zig/src/families/inkling2/loop_exl3_experts.zig
+index 71323eb465..8d58a9be6c 100644
+--- a/zig/src/families/inkling2/loop_exl3_experts.zig
++++ b/zig/src/families/inkling2/loop_exl3_experts.zig
+@@ -319,7 +319,7 @@ pub const Kernels = struct {
+             if (mx != null or dense != null) mx_scratch = try MxScratch.create(batch.?, dense);
+             // The desktop decode and Spark prefill variants are selected independently.
+             main.x3ld = try ex.Experts.VectorLoads.resolve(main.mod, batch.?);
+-            if (sm == 120) main.short = try batch.?.function("tf_exl3_grouped_short_2");
++            if (sm == 120 or sm == 121) main.short = try batch.?.function("tf_exl3_grouped_short_2");
+             if (sm == 121) {
+                 main.prefill = try batch.?.function("tf_exl3_grouped_prefill_2");
+                 const gateup = try batch.?.function("tf_ink2_exl3_resident_gateup");
+-- 
+2.56.1
+

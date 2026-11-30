@@ -1,0 +1,74 @@
+From d05dff86d331c93fbc37112d84cdb78c8728e8e5 Mon Sep 17 00:00:00 2001
+From: Maxrio9 <70799635+Maxrio9@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 08:28:15 +0100
+Subject: [PATCH 09/16] inkling2 cuda: one CTA per pair for the prompt-expert
+ input rotation
+
+tf_ink2_exl3_rot_{mxfp8,f16} ran one 32-thread CTA for every (pair,
+128-column chunk, matrix): ~590,000 one-warp CTAs for a 2048-row pass,
+each loading its row and scale vector with four 2-byte loads a thread.
+A CTA now takes one (pair, matrix) with a warp a chunk (18 warps for
+D = 2304) and loads 8 bytes at a time. Same arithmetic per chunk.
+
+Measured on DGX Spark (spark2, 4.0bpw, 2048-row passes):
+- nsys 8K: rot_mxfp8 152.5 -> 132.0 ms (237 launches)
+- cold 8K prefill (3 reps), bracket HEAD / this / HEAD / this:
+  3,220.2 / 3,271.2 / 3,225.2 / 3,260.7 tok/s (+1.3%)
+- KL oracle vs v3: top-1 8/8, max KL 3.99e-9
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ zig/kernels/cuda/inkling2/exl3_prefill_gm.cuh   | 12 ++++++++----
+ zig/src/families/inkling2/loop_exl3_experts.zig |  4 +++-
+ 2 files changed, 11 insertions(+), 5 deletions(-)
+
+diff --git a/zig/kernels/cuda/inkling2/exl3_prefill_gm.cuh b/zig/kernels/cuda/inkling2/exl3_prefill_gm.cuh
+index c55f98c927..323449d6fc 100644
+--- a/zig/kernels/cuda/inkling2/exl3_prefill_gm.cuh
++++ b/zig/kernels/cuda/inkling2/exl3_prefill_gm.cuh
+@@ -449,19 +449,23 @@ __device__ __forceinline__ void project(const ProjectArgs& a, uint8_t* ring, int
+ 
+ template <bool MX>
+ __device__ __forceinline__ void rotate(const RotArgs& a) {
+-    const int pair = blockIdx.x, col = blockIdx.y, mat = blockIdx.z, lane = threadIdx.x;
++    // One CTA a (pair, matrix), a warp a 128-column chunk (D / COLS warps).
++    const int pair = blockIdx.x, col = threadIdx.x >> 5, mat = blockIdx.z, lane = threadIdx.x & 31;
+     const int expert = a.pick[pair];
+     if (expert < 0 || expert >= a.experts) return;
+     const int c = col * COLS + 4 * lane;
+     const uint16_t* src = a.x + size_t(pair / a.slots) * a.stride + c;
+     const half* suh = (mat ? a.suh_u : a.suh_g) + expert * D + c;
+     uint8_t* dst = mat ? a.xu : a.xg;
++    // 8-byte loads: c is a multiple of 4 and the row stride and D are multiples of 4 elements.
++    const uint2 xs = *reinterpret_cast<const uint2*>(src), ss = *reinterpret_cast<const uint2*>(suh);
++    const uint16_t xv[4] = {uint16_t(xs.x), uint16_t(xs.x >> 16), uint16_t(xs.y), uint16_t(xs.y >> 16)};
++    const uint16_t sv[4] = {uint16_t(ss.x), uint16_t(ss.x >> 16), uint16_t(ss.y), uint16_t(ss.y >> 16)};
+     float v[4];
+ #pragma unroll
+     for (int j = 0; j < 4; ++j) {
+-        const float x = a.dtype == 1 ? __bfloat162float(__ushort_as_bfloat16(src[j]))
+-                                     : __half2float(__ushort_as_half(src[j]));
+-        v[j] = x * __half2float(suh[j]);
++        const float x = a.dtype == 1 ? __bfloat162float(__ushort_as_bfloat16(xv[j])) : __half2float(__ushort_as_half(xv[j]));
++        v[j] = x * __half2float(__ushort_as_half(sv[j]));
+     }
+     fwht128(v, lane);
+     if constexpr (MX) {
+diff --git a/zig/src/families/inkling2/loop_exl3_experts.zig b/zig/src/families/inkling2/loop_exl3_experts.zig
+index c88c0a275f..71323eb465 100644
+--- a/zig/src/families/inkling2/loop_exl3_experts.zig
++++ b/zig/src/families/inkling2/loop_exl3_experts.zig
+@@ -485,7 +485,9 @@ fn runGm(e: *const Kernels, gm: Gm, s: cuda.Stream, l: ex.Layer, caps: Caps, x:
+         .experts = @intCast(l.experts),
+         .pairs = @intCast(pairs),
+     });
+-    try launch.launch(gm.rot, .{ .grid = .{ .x = @intCast(pairs), .y = @intCast(l.dims / Gm.cols), .z = 2 }, .block = .{ .x = 32 } }, s, &args);
++    // A CTA a (pair, matrix): a warp a 128-column chunk. Its 8-byte row loads need a stride of 4 elements.
++    if (stride % 4 != 0) return error.BadExperts;
++    try launch.launch(gm.rot, .{ .grid = .{ .x = @intCast(pairs), .y = 1, .z = 2 }, .block = .{ .x = @intCast(32 * (l.dims / Gm.cols)) } }, s, &args);
+     var project: ProjectArgs = .{
+         .x0 = sc.xg,
+         .x1 = sc.xu,
+-- 
+2.56.1
+

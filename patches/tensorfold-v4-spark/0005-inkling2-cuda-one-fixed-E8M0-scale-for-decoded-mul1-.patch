@@ -1,0 +1,65 @@
+From edf86f09b868adb372bd96f112383f51d50ad606 Mon Sep 17 00:00:00 2001
+From: Maxrio9 <70799635+Maxrio9@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 07:25:07 +0100
+Subject: [PATCH 05/16] inkling2 cuda: one fixed E8M0 scale for decoded mul1
+ weight tiles
+
+The wide gm prompt-expert kernels requantise each decoded 32-weight block
+of an EXL3 mul1 trellis to MXFP8 with its own E8M0 scale (an amax search:
+half-precision maxima, two shuffles and the scale arithmetic per row pair,
+~10% of gate/up's instructions). Every mul1 value is a normal FP16 of
+magnitude 0.0018157958984375 .. 3.453125, so times 2^6 all of them are
+normal E4M3 values (0.116 .. 221, inside 2^-6 .. 448). A fixed scale of
+2^-6 therefore rounds each weight to the same 3 mantissa bits and gives
+each MMA the same scaled products as the per-block scale did; the search
+goes away.
+
+Measured on DGX Spark (spark2, 4.0bpw, 2048-row passes):
+- nsys 8K: gm gate/up 740.3 -> 654.5 ms, gm down (176-row) 417.6 -> 404.0 ms
+- cold 8K prefill (3 reps), bracket HEAD / this / HEAD / this:
+  3,025.1 / 3,147.7 / 3,023.6 / 3,155.1 tok/s (+4.2%)
+- KL oracle vs v3: top-1 8/8, max KL 1.57e-8 (gate 1e-3; the run-to-run
+  spread of the unordered expert sums)
+No spills (gate/up 128, down 121/128 registers); test-kernel-contract passes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ zig/kernels/cuda/inkling2/exl3_prefill_gm.cuh | 18 +++++++-----------
+ 1 file changed, 7 insertions(+), 11 deletions(-)
+
+diff --git a/zig/kernels/cuda/inkling2/exl3_prefill_gm.cuh b/zig/kernels/cuda/inkling2/exl3_prefill_gm.cuh
+index feaf1e199a..7c6531ba30 100644
+--- a/zig/kernels/cuda/inkling2/exl3_prefill_gm.cuh
++++ b/zig/kernels/cuda/inkling2/exl3_prefill_gm.cuh
+@@ -98,21 +98,17 @@ __device__ __forceinline__ uint32_t pack_mul1(uint32_t lo, uint32_t hi, uint32_t
+     return quad_lane < 2 ? __byte_perm(even, odd, 0x5410) : __byte_perm(even, odd, 0x7632);
+ }
+ 
+-// All 1021 mul1 byte sums yield normal FP16 magnitudes in [0.0018157958984375, 3.453125].
++// All 1021 mul1 byte sums yield normal FP16 magnitudes in [0.0018157958984375, 3.453125]. Times 2^6 they span
++// [0.1162, 221]: normal E4M3 values (2^-6 .. 448) for every block, so one fixed E8M0 scale (2^-6) gives each weight the
++// same 3-bit rounding and the same scaled product as the block's own amax scale did, without the amax search.
++constexpr int kMul1Scale = 127 - 6;
+ __device__ __forceinline__ int quantize_mul1_row(uint32_t lo0, uint32_t hi0, uint32_t lo1, uint32_t hi1,
+                                                 int quad_lane, uint32_t& a0, uint32_t& a1) {
+-    constexpr uint32_t abs = 0x7fff7fffu;
+-    uint32_t max_pair = max_half2(max_half2(lo0 & abs, hi0 & abs), max_half2(lo1 & abs, hi1 & abs));
+-    max_pair = max_half2(max_pair, __shfl_xor_sync(WARP, max_pair, 1));
+-    max_pair = max_half2(max_pair, __shfl_xor_sync(WARP, max_pair, 2));
+-    const uint32_t amax = max(max_pair & 0xffffu, max_pair >> 16);
+-    // 448 = 1.75 * 2^8. Its exponent and mantissa select exactly the rounded-up E8M0 scale.
+-    const int scale = (amax >> 10) + 104 + ((amax & 0x3ffu) > 0x300u);
+-    // Scaling these normals up to at most 448 only raises their exponents. Neither half carries into the other.
+-    const uint32_t shift = uint32_t(127 - scale) * 0x04000400u;
++    // Scaling these normals up by 2^6 only raises their exponents. Neither half carries into the other.
++    constexpr uint32_t shift = uint32_t(127 - kMul1Scale) * 0x04000400u;
+     a0 = pack_mul1(lo0, hi0, shift, quad_lane);
+     a1 = pack_mul1(lo1, hi1, shift, quad_lane);
+-    return scale;
++    return kMul1Scale;
+ }
+ 
+ __device__ __forceinline__ uint32_t quantize_mul1(const uint32_t (&lo)[4], const uint32_t (&hi)[4],
+-- 
+2.56.1
+
