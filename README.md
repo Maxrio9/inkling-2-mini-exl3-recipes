@@ -2,7 +2,11 @@
 
 Run **Inkling 2 Mini** (Thinking Machines' looped MoE reasoning + vision model) locally on NVIDIA GPUs through an OpenAI-compatible API — including **16 GB and 24 GB consumer cards**, **32 GB workstations**, and **DGX Spark**.
 
-This repository pairs [Maxrio's EXL3 weights](https://huggingface.co/Maxrio/Inkling-2-Mini-exl3) (`3.3bpw` / `4.0bpw`) with [Inco AI's DFlash2 speculative drafter](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) ([FP8 Blackwell package](https://huggingface.co/Maxrio/Inkling-2-Mini-DFlash2-FP8)) on the TensorFold [`inkling2-mini-exl3-v4`](https://github.com/Maxrio9/TensorFold/releases/tag/inkling2-mini-exl3-v4) engine release.
+This repository pairs [Maxrio's EXL3 weights](https://huggingface.co/Maxrio/Inkling-2-Mini-exl3) (`3.3bpw` / `4.0bpw`) with [Inco AI's DFlash2 speculative drafter](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) ([FP8 Blackwell package](https://huggingface.co/Maxrio/Inkling-2-Mini-DFlash2-FP8)) on the TensorFold [`inkling2-mini-exl3-v5`](https://github.com/aktor-lab/TensorFold/releases/tag/inkling2-mini-exl3-v5) engine release.
+
+### Highlights in v5
+
+- **Fixes `sm_86`/`sm_89` startup capacity check (`#1`):** `DensePlan.reserveSegments` now gates segment scratch budgeting on `compute_capability >= 120` (`aktor-lab/TensorFold` `inkling2-mini` @ [`84562f32f0`](https://github.com/aktor-lab/TensorFold/commit/84562f32f09d033a60048144c57119fa6a800006)), resolving the `2,491,648`-byte (`19`-page) Mini CUDA startup mismatch on Ampere/Ada GPUs (`7,078,656` B allocated vs `9,570,304` B previously planned) while preserving all `v4` Blackwell (`sm_120`/`sm_121`) kernels and card capacities unchanged.
 
 ### Highlights in v4
 
@@ -29,7 +33,7 @@ cd inkling-2-mini-exl3-recipes
 ./start.sh
 ```
 
-`./start.sh` detects your GPU, display session, and free VRAM, downloads and SHA-256 verifies the newest TensorFold release (v4), EXL3 model branch, and DFlash2 drafter, sizes the KV pool to your card's current free memory, and serves an OpenAI-compatible API at `http://127.0.0.1:8080/v1` (check `http://127.0.0.1:8080/v1/models`).
+`./start.sh` detects your GPU, display session, and free VRAM, downloads and SHA-256 verifies the newest TensorFold release (v5), EXL3 model branch, and DFlash2 drafter, sizes the KV pool to your card's current free memory, and serves an OpenAI-compatible API at `http://127.0.0.1:8080/v1` (check `http://127.0.0.1:8080/v1/models`).
 
 Useful launcher options:
 - `./start.sh --dry-run` — preview the chosen recipe without downloading anything.
@@ -140,7 +144,7 @@ Bracket-verified cold prefill (prompt cache disabled):
 
 ### Manual install (without `start.sh`)
 
-1. **Download and verify the engine archive** from [`inkling2-mini-exl3-v4`](https://github.com/Maxrio9/TensorFold/releases/tag/inkling2-mini-exl3-v4):
+1. **Download and verify the engine archive** from [`inkling2-mini-exl3-v5`](https://github.com/aktor-lab/TensorFold/releases/tag/inkling2-mini-exl3-v5):
    - `tensorfold-1.3.4-linux-x86_64.tar.gz` for RTX 30 (`sm_86`), RTX 40 (`sm_89`), RTX 50 & RTX PRO Blackwell (`sm_120`).
    - `tensorfold-1.3.4-linux-aarch64.tar.gz` for DGX Spark (`sm_121`).
    Verify against `SHA256SUMS`, extract, and enter the extracted directory.
@@ -160,7 +164,7 @@ Vision presets require the CUDA 13 cuBLAS runtime (`libcublasLt.so.13`). PNG dec
 
 ### Build from source
 
-Requires Zig 0.17.0 and CUDA `nvcc` 13.2+ (`13.4` recommended for Blackwell MXFP8 MMA). From [Maxrio9/TensorFold](https://github.com/Maxrio9/TensorFold) branch `inkling2-mini` (release `inkling2-mini-exl3-v4`):
+Requires Zig 0.17.0 and CUDA `nvcc` 13.2+ (`13.4` recommended for Blackwell MXFP8 MMA). From [`aktor-lab/TensorFold`](https://github.com/aktor-lab/TensorFold) branch `inkling2-mini` @ [`84562f32f0`](https://github.com/aktor-lab/TensorFold/commit/84562f32f09d033a60048144c57119fa6a800006) (release `inkling2-mini-exl3-v5`):
 
 ```sh
 zig build native -Dsm=120 -Dnvcc="$(command -v nvcc)" -Doptimize=safe
